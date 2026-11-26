@@ -10,3 +10,8 @@ export const hostname = env.BUILDER_HOST || "127.0.0.1";
 /** 网关把调用者的身份放在哪个请求头里（网关怎么带还没定）；本机开发时网页自己带上填的名字 */
 export const userHeader = env.BUILDER_USER_HEADER || "x-builder-user";
 export const model = env.BUILDER_MODEL || env.MODEL || "deepseek/deepseek-flash";
+
+/** 配置一个代码仓库后，Builder 可以把改代码的请求交给 Claude Code。 */
+export const codeRepo = env.BUILDER_CODE_REPO;
+export const codeModel = env.BUILDER_CODE_MODEL;
+export const codeTest = env.BUILDER_CODE_TEST;

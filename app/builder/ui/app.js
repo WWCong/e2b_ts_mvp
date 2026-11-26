@@ -342,9 +342,9 @@ function listen() {
         receive(value);
         // 第一次在某个聊天里说话，树里多出这个聊天
         if (!state.index.has(value.path)) await loadTree();
-      } else if (event.operation === "chat_retry") {
+      } else if (event.operation === "chat_retry" || event.operation === "chat_delegate") {
         await refreshChat(value.path);
-      } else if (event.operation === "chat_answer") {
+      } else if (event.operation === "chat_answer" || event.operation === "chat_code") {
         await Promise.all([loadTree(), refreshChat(value.path)]);
       } else if (event.operation === "tree_create") {
         await loadTree();

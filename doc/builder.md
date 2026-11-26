@@ -42,7 +42,7 @@ weekly_report/
 | 3 | 分支聊天：每个人从主聊天开分支，在分支里 @builder 带上主聊天到分叉处与分支的上下文 | |
 | 4 | 待办与进度：结构的待办，status 看进度 | |
 | 5 | 溯源：builder 做的每一步挂在聊天下，按时间线看 | |
-| 6 | 维护项目：项目代码、命令、提交；危险的动作在聊天里由人点头 | |
+| 6 | 维护项目：项目代码、命令、提交；危险的动作在聊天里由人点头 | 可试用代码任务，输出 diff |
 | 7 | 页面与 script：html 产物调 builder 写的接口 | |
 | 8 | 自维护：改自己的 script 包与页面（运行中生效）；改插件走提交与重启 | |
 
@@ -55,3 +55,11 @@ weekly_report/
 - **服务接口**：内网 HTTP（缺省 127.0.0.1:8090）。调用者取自身份请求头；所有人看得到所有的树与事件（会话公开）；静态文件：`/` 是网页，`/tree/` 是树里的文件（产物），`/vendor/marked/` 是网页渲染 Markdown 用的库（内网不一定连得上 CDN）。
 - **网页**（`ui/`，原生 JS，不用构建）：左边树（每个结构固定有主聊天），中间产物，右边聊天；订阅事件流，`chat_post` 结束就把消息加进来，有人建了结构就刷新树。名字存在浏览器里。地址里的 `#路径` 指向选中的东西，可以发给别人。
 - **本地跑**：`bun run builder`，浏览器打开 `http://127.0.0.1:8090`。试用 `@builder` 时按 `.env.example` 配置模型的 API Key。模型依次取 `BUILDER_MODEL`、`MODEL`，缺省 `deepseek/deepseek-flash`。
+
+## 后台代码任务
+
+在 `.env` 配置 `BUILDER_CODE_REPO`（本地 Git 仓库）和 `ANTHROPIC_API_KEY`，重启 Builder。每个任务从绑定仓库的已提交 HEAD 准备一个独立检出，Claude Agent SDK 在那里阅读和修改文件。可用 `BUILDER_CODE_MODEL` 选择 Claude 模型。
+
+在主聊天发「`@builder 修改绑定仓库的 README.md，补一节本地启动说明`」。Builder 引用原消息并显示后台处理状态，期间仍然可以聊天和调用 Builder。结果写回同一条引用回复，包含改动摘要、测试结果和可以在中栏打开的 diff。要应用改动，可以审阅 diff 后在仓库中执行 `git apply`。
+
+用 `BUILDER_CODE_TEST` 配置项目的测试命令，例如适用于自带测试且无需安装依赖的 Node 项目的 `node --test`。测试通过 Linux 的 Bubblewrap 在独立环境中运行，需要主机支持用户命名空间。在测试命令未配置或隔离环境不可用时，回复会显示测试跳过。任务状态和检出保存在 `BUILDER_HOME/state/`。

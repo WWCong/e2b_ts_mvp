@@ -2,8 +2,9 @@
 
 import { z } from "zod";
 import { op, opaque, plugin, type Ctx } from "stdlib";
+import type { CodingExecutor, CodingResult } from "../../coding";
 import { treePath } from "../tree";
-import { answer, artifact } from "./assistant";
+import { answer, artifact, codeTaskArgs } from "./assistant";
 
 export type Message = {
   id: string;
@@ -11,11 +12,23 @@ export type Message = {
   text: string;
   at: number;
   builderStatus?: "pending" | "failed" | "done";
+  codeStatus?: CodeTask["status"];
   role?: "builder";
   replyTo?: string;
   artifacts?: string[];
 };
 type StoredMessage = Message & { builderAttempt?: string };
+type CodeTask = {
+  id: string;
+  path: string;
+  dispatchId: string;
+  task: string;
+  sessionId?: string;
+} & (
+  { status: "running" } |
+  { status: "done"; result: CodingResult } |
+  { status: "failed" }
+);
 
 /** 聊天的路径：某个结构下的 名字.chat */
 const chatPath = treePath.refine((p) => /(^|\/)[\p{L}\p{N}_-]+\.chat$/u.test(p), "path: <structure>/<name>.chat");
@@ -35,7 +48,8 @@ function serialByPath() {
   };
 }
 
-export default plugin({ needs: ["workspace"] }, (_config, { workspace: tree }) => {
+export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding }: { coding?: CodingExecutor } = {}, { workspace: tree, store }) => {
+  if (coding && !store) throw new Error("Builder code tasks require a state volume");
   const writeChat = serialByPath();
   const answerChat = serialByPath();
   const load = async (path: string): Promise<StoredMessage[]> => {
@@ -47,6 +61,44 @@ export default plugin({ needs: ["workspace"] }, (_config, { workspace: tree }) =
     tree.write(path, messages.map((m) => `${JSON.stringify(m)}\n`).join(""));
   const structureOf = (path: string) => path.split("/").slice(0, -1).join("/");
   const publicMessage = ({ builderAttempt: _, ...message }: StoredMessage): Message => message;
+  const codeFile = (id: string) => `code/${id}.json`;
+  const loadCode = async (id: string): Promise<CodeTask | undefined> => {
+    if (!store) return undefined;
+    const file = codeFile(id);
+    if (!(await store.stat(file))) return undefined;
+    return JSON.parse(new TextDecoder().decode(await store.read(file))) as CodeTask;
+  };
+  const saveCode = (job: CodeTask) => store!.write(codeFile(job.id), JSON.stringify(job));
+
+  async function publishCode(job: CodeTask) {
+    const artifacts: string[] = [];
+    let text = "Claude Code 正在处理代码任务。";
+    if (job.status === "failed") text = "Claude Code 没能完成这次代码任务。检查编码服务配置后，可以重新发送请求。";
+    if (job.status === "done") {
+      const { summary, diff, tests } = job.result;
+      text = `${summary.trim() || "Claude Code 已完成代码任务。"}${diff ? "" : "\n\n没有文件改动。"}\n\n测试\n${tests}`;
+      if (diff) {
+        const directory = structureOf(job.path);
+        const file = `code-${job.id}.diff`;
+        const path = directory ? `${directory}/${file}` : file;
+        await tree.write(path, diff);
+        artifacts.push(path);
+      }
+    }
+    await writeChat(job.path, async () => {
+      const messages = await load(job.path);
+      const id = `code-${job.id}`;
+      const previous = messages.find((message) => message.id === id);
+      if (job.status === "running" && previous?.codeStatus && previous.codeStatus !== "running") return;
+      const reply: Message = {
+        id, author: "Builder", role: "builder", replyTo: job.id, codeStatus: job.status, text, at: previous?.at ?? Date.now(),
+        ...(artifacts.length ? { artifacts } : {}),
+      };
+      if (previous) messages[messages.indexOf(previous)] = reply;
+      else messages.push(reply);
+      await save(job.path, messages);
+    });
+  }
 
   async function start(ctx: Ctx, path: string, request: StoredMessage) {
     if (request.builderStatus === "pending" && request.builderAttempt === ctx.runId) {
@@ -122,7 +174,7 @@ export default plugin({ needs: ["workspace"] }, (_config, { workspace: tree }) =
 
       answer: op({
         input: requestInput.extend({ attempt: z.string().min(1) }),
-        only: ["model_complete", "chat_artifact"],
+        only: ["model_complete", "chat_artifact", "chat_delegate"],
         impl: (ctx, { path, id, attempt }) => answerChat(path, async () => {
           ctx.signal.throwIfAborted();
           const history = await load(path);
@@ -131,9 +183,9 @@ export default plugin({ needs: ["workspace"] }, (_config, { workspace: tree }) =
           if (request?.builderStatus !== "pending" || request.builderAttempt !== attempt) return { path };
 
           const artifacts = new Set(request.artifacts);
-          let text: string | undefined;
+          let text: string | null | undefined;
           try {
-            text = await answer(ctx, structureOf(path), history.slice(0, index + 1), artifacts);
+            text = await answer(ctx, path, structureOf(path), history.slice(0, index + 1), artifacts, Boolean(coding));
           } catch {
             ctx.signal.throwIfAborted();
           }
@@ -145,8 +197,8 @@ export default plugin({ needs: ["workspace"] }, (_config, { workspace: tree }) =
             delete current.artifacts;
             if (text === undefined) {
               if (artifacts.size) current.artifacts = [...artifacts];
-            } else {
-              const reply: Message = { id: ctx.runId, author: "Builder", text, at: Date.now(), role: "builder", replyTo: id };
+            } else if (text !== null || artifacts.size) {
+              const reply: Message = { id: ctx.runId, author: "Builder", text: text ?? "已保存本轮产物。", at: Date.now(), role: "builder", replyTo: id };
               if (artifacts.size) reply.artifacts = [...artifacts];
               messages.push(reply);
             }
@@ -159,6 +211,61 @@ export default plugin({ needs: ["workspace"] }, (_config, { workspace: tree }) =
       artifact: op({
         input: z.object({ directory: treePath, name: z.string(), args: z.unknown() }),
         impl: (_ctx, { directory, name, args }) => artifact(tree, directory, name, args),
+      }),
+
+      delegate: op({
+        input: z.object({ path: chatPath, id: z.uuid(), args: z.unknown() }),
+        only: ["chat_code"],
+        impl: async (ctx, { path, id, args }): Promise<{ path: string; text: string }> => {
+          if (!coding) throw new Error("这个项目还没有配置代码执行器");
+          const { task } = codeTaskArgs.parse(args);
+          let job = await loadCode(id);
+          if (!job) {
+            const request = (await load(path)).find((message) => message.id === id);
+            if (request?.builderStatus !== "pending") throw new Error("找不到仍在处理的原始请求");
+            job = { id, path, dispatchId: ctx.runId, task: `用户请求：${request.text}\n\n任务说明：${task}`, status: "running" };
+            await saveCode(job);
+          }
+          if (job.dispatchId !== ctx.runId) return { path, text: "该请求已经有一个代码任务" };
+          if (job.status === "running") await publishCode(job);
+          const spawned = await ctx.spawn("chat_code", { id });
+          if (!spawned.ok) {
+            ctx.signal.throwIfAborted();
+            job = { ...job, status: "failed" };
+            await saveCode(job);
+            await publishCode(job);
+          }
+          return { path, text: spawned.ok ? "代码任务已开始" : "代码任务启动失败" };
+        },
+      }),
+
+      code: op({
+        input: z.object({ id: z.uuid() }),
+        only: [],
+        impl: async (ctx, { id }) => {
+          let job = await loadCode(id);
+          if (!coding || !job) throw new Error("找不到代码执行器或任务");
+          if (job.status === "running") {
+            const running = job;
+            try {
+              const result = await coding.run({ id, task: running.task, sessionId: running.sessionId }, {
+                signal: ctx.signal,
+                onSession: async (sessionId) => {
+                  running.sessionId = sessionId;
+                  await saveCode(running);
+                },
+              });
+              job = { ...running, status: "done", result };
+            } catch {
+              ctx.signal.throwIfAborted();
+              job = { ...running, status: "failed" };
+            }
+            ctx.signal.throwIfAborted();
+            await saveCode(job);
+          }
+          await publishCode(job);
+          return { path: job.path };
+        },
       }),
     },
   };
