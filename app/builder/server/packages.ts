@@ -5,10 +5,12 @@
 
 import type chat from "./plugins/chat";
 import type tree from "./plugins/tree";
+import type model from "../../mvp/server/plugins/model";
 
 declare module "stdlib" {
   interface Packages {
     chat: typeof chat;
+    model: typeof model;
     tree: typeof tree;
   }
 }

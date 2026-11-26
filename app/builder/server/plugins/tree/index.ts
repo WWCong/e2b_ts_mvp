@@ -10,7 +10,7 @@ import { op, opaque, plugin, type Volume } from "stdlib";
 export const treePath = z.string().refine((p) => p === "" || p.split("/").every((seg) => seg !== "" && !seg.startsWith(".")), "path: segments joined by /, none empty or starting with .");
 
 /** 结构的名字：字母（含中文）、数字、_ 与 -，最长 64 */
-const structureName = /^[\p{L}\p{N}_-]{1,64}$/u;
+export const structureName = /^[\p{L}\p{N}_-]{1,64}$/u;
 
 export type Structure = {
   name: string;

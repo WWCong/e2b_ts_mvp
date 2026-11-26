@@ -6,6 +6,7 @@
   <title>builder</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/vendor/marked/marked.umd.js"></script>
+  <script src="/vendor/dompurify/purify.min.js"></script>
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -21,7 +22,10 @@
       <div class="chat-head" id="chat-head"></div>
       <ol class="messages" id="messages"></ol>
       <form id="say">
-        <textarea id="text" rows="3" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="compose">
+          <textarea id="text" rows="3" aria-label="聊天消息" aria-controls="mention" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <button type="button" id="mention" hidden>@builder</button>
+        </div>
         <button type="submit">发送</button>
       </form>
     </aside>

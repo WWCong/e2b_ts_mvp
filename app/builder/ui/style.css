@@ -49,6 +49,17 @@ main > * { min-height: 0; overflow: auto; }
 .message time { color: var(--muted); font-size: 12px; }
 .message .text { margin-top: 2px; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .message.mine .who { color: var(--accent); }
+.message.builder .who { color: var(--accent); }
+.reply-quote { margin: 5px 0; padding: 4px 8px; border-left: 2px solid var(--line); color: var(--muted); }
+.message .reply-quote .text { margin: 0; }
+.reply-status { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.retry { padding: 0; border: none; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
+.retry:disabled { color: var(--muted); cursor: default; }
+.reply-artifacts { display: flex; flex-wrap: wrap; gap: 4px 12px; list-style: none; margin: 4px 0 0; padding: 0; overflow-wrap: anywhere; }
+.reply-artifacts a { color: var(--accent); }
 #say { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
-#say textarea { flex: 1; resize: none; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
-#say button { align-self: flex-end; border: none; background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+.compose { position: relative; flex: 1; min-width: 0; }
+#say textarea { display: block; width: 100%; resize: none; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+#say button[type="submit"] { align-self: flex-end; border: none; background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+#mention { position: absolute; bottom: calc(100% + 4px); left: 0; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--accent); font: inherit; cursor: pointer; }
+#mention:hover, #mention:focus-visible { background: var(--accent-soft); }

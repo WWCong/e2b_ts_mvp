@@ -33,7 +33,7 @@ describe("builder 的服务端", () => {
     const [zhang, li] = [as("张三"), as("李四")];
 
     expect(await (await fetch(`${url}/`)).text()).toContain("<title>builder</title>");
-    for (const path of ["/app.js", "/style.css", "/vendor/marked/marked.umd.js"]) expect((await fetch(`${url}${path}`)).status).toBe(200);
+    for (const path of ["/app.js", "/style.css", "/vendor/marked/marked.umd.js", "/vendor/dompurify/purify.min.js"]) expect((await fetch(`${url}${path}`)).status).toBe(200);
 
     // 李四开着网页（事件流），张三建结构、说话
     const reader = (await fetch(`${url}/events`)).body!.getReader();
@@ -54,6 +54,6 @@ describe("builder 的服务端", () => {
 
     proc.kill("SIGINT");
     expect(await proc.exited).toBe(0);
-    expect(await new Response(proc.stdout).text()).toBe(`harness 在 ${url} 上服务，对外：tree_list、tree_create、chat_read、chat_post\n`);
+    expect(await new Response(proc.stdout).text()).toBe(`harness 在 ${url} 上服务，对外：tree_list、tree_create、chat_read、chat_post、chat_retry\n`);
   });
 });

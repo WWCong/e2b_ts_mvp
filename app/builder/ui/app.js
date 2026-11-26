@@ -5,6 +5,10 @@ const USER_HEADER = "x-builder-user";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
+const composer = $("text");
+const mentionButton = $("mention");
+const mentionText = "@builder";
+
 const state = {
   name: localStorage.getItem("builder.name") || "",
   /** 整棵树（tree_list 的结果） */
@@ -43,8 +47,14 @@ function askName() {
 }
 
 // ---- 树 ----
+let treeRequest = 0;
+let renderedTreeRequest = 0;
 async function loadTree() {
-  state.tree = await call("tree_list");
+  const request = ++treeRequest;
+  const tree = await call("tree_list");
+  if (request < renderedTreeRequest) return;
+  renderedTreeRequest = request;
+  state.tree = tree;
   state.index.clear();
   const walk = (s) => {
     // 每个结构都有主聊天：还没人说过话时文件还没有，也照样列出来
@@ -56,6 +66,8 @@ async function loadTree() {
   };
   walk(state.tree);
   renderTree();
+  const kind = state.index.get(state.selected)?.kind;
+  if (kind === "structure" || kind === "chat") await renderView(state.selected, kind);
 }
 
 function icon(name) {
@@ -116,11 +128,13 @@ function select(path) {
   const structure = kind === "structure" ? path : parentOf(path);
   $("where").textContent = path || "（根）";
   renderTree();
-  renderView(path, kind);
-  openChat(kind === "chat" ? path : mainChatOf(structure));
+  renderView(path, kind).catch(console.error);
+  openChat(kind === "chat" ? path : mainChatOf(structure)).catch(console.error);
 }
 
+let viewRequest = 0;
 async function renderView(path, kind) {
+  const request = ++viewRequest;
   const view = $("view");
   if (kind === "structure" || kind === "chat") {
     const s = state.index.get(kind === "chat" ? parentOf(path) : path)?.node ?? state.tree;
@@ -133,62 +147,176 @@ async function renderView(path, kind) {
     view.innerHTML = `<iframe src="${esc(url)}" title="${esc(path)}"></iframe>`;
     return;
   }
-  const text = await (await fetch(url)).text();
-  view.innerHTML = path.endsWith(".md") ? `<div class="doc">${marked.parse(text)}</div>` : `<div class="doc"><pre>${esc(text)}</pre></div>`;
+  const text = await (await fetch(url, { cache: "no-cache" })).text();
+  if (request !== viewRequest) return;
+  view.innerHTML = path.endsWith(".md")
+    ? `<div class="doc">${DOMPurify.sanitize(marked.parse(text))}</div>`
+    : `<div class="doc"><pre>${esc(text)}</pre></div>`;
 }
 
-window.addEventListener("hashchange", () => {
-  const path = decodeURIComponent(location.hash.slice(1));
-  if (path !== state.selected) select(path);
+window.addEventListener("hashchange", async () => {
+  const hash = location.hash;
+  const path = decodeURIComponent(hash.slice(1));
+  if (path === state.selected) return;
+  if (!state.index.has(path)) await loadTree();
+  if (location.hash === hash) select(path);
 });
 
 // ---- 聊天 ----
+let chatRequest = 0;
 async function openChat(path) {
+  if (state.chat === path) return;
   state.chat = path;
   const structure = parentOf(path);
   const name = path.split("/").at(-1).replace(/\.chat$/, "");
   $("chat-head").innerHTML = `${esc(name === "main" ? "主聊天" : name)}<small>${esc(structure || "（根）")}</small>`;
   state.messages = [];
   renderMessages();
+  updateMention();
+  await refreshChat(path);
+}
+
+async function refreshChat(path) {
+  if (path !== state.chat) return;
+  const request = ++chatRequest;
   const messages = await call("chat_read", { path });
-  if (state.chat !== path) return;
-  state.messages = messages;
+  if (request !== chatRequest || path !== state.chat) return;
+  // 保留读取期间从事件流收到的新消息，已存盘的同一条消息以读取结果为准。
+  const saved = new Set(messages.map((message) => message.id));
+  state.messages = [...messages, ...state.messages.filter((message) => !saved.has(message.id))];
   renderMessages();
 }
 
 function renderMessages() {
   const list = $("messages");
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const byId = new Map(state.messages.map((m) => [m.id, m]));
   list.innerHTML = state.messages.length
-    ? state.messages
-        .map((m) => {
-          const at = new Date(m.at).toLocaleString("zh-CN", { hour12: false });
-          return `<li class="message${m.author === state.name ? " mine" : ""}"><span class="who">${esc(m.author)}</span><time>${esc(at)}</time><div class="text">${esc(m.text)}</div></li>`;
-        })
-        .join("")
+    ? state.messages.map((m) => renderMessage(m, byId.get(m.replyTo))).join("")
     : `<li class="empty">还没人说话</li>`;
-  list.scrollTop = list.scrollHeight;
+  if (atBottom) list.scrollTop = list.scrollHeight;
+}
+
+const retrying = new Set();
+function renderMessage(message, quoted) {
+  const at = new Date(message.at).toLocaleString("zh-CN", { hour12: false });
+  const mine = state.name && message.author === state.name;
+  const kind = message.role === "builder" ? " builder" : mine ? " mine" : "";
+  const quote = quoted
+    ? `<blockquote class="reply-quote"><strong>${esc(quoted.author)}</strong><div class="text">${esc(quoted.text)}</div></blockquote>`
+    : "";
+  const artifacts = message.artifacts?.map((path) =>
+    `<li><a href="#${encodeURIComponent(path)}" data-artifact="${esc(path)}" title="${esc(path)}">打开 ${esc(path.split("/").at(-1))}</a></li>`).join("");
+  const links = artifacts ? `<ul class="reply-artifacts">${artifacts}</ul>` : "";
+  let status = "";
+  if (message.builderStatus === "pending") status = `<div class="reply-status">builder 正在处理…</div>`;
+  if (message.builderStatus === "failed") {
+    const retry = mine
+      ? ` <button type="button" class="retry" data-retry="${esc(message.id)}"${retrying.has(message.id) ? " disabled" : ""}>重试</button>`
+      : "";
+    status = `<div class="reply-status">builder 回复失败${retry}</div>`;
+  }
+  return `<li class="message${kind}"><span class="who">${esc(message.author)}</span><time>${esc(at)}</time>${quote}<div class="text">${esc(message.text)}</div>${links}${status}</li>`;
 }
 
 $("say").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const text = $("text").value.trim();
+  const text = composer.value.trim();
   if (!text) return;
   if (!state.name) askName();
   if (!state.name) return;
-  $("text").value = "";
+  const path = state.chat;
+  composer.value = "";
+  updateMention();
   try {
-    const message = await call("chat_post", { path: state.chat, text });
+    const message = await call("chat_post", { path, text });
     receive(message);
   } catch (err) {
-    $("text").value = text;
+    if (path === state.chat && !composer.value) {
+      composer.value = text;
+      updateMention();
+    }
     alert(err.message);
   }
 });
 
-$("text").addEventListener("keydown", (ev) => {
-  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+$("messages").addEventListener("click", async (ev) => {
+  const artifact = ev.target.closest("[data-artifact]");
+  if (artifact?.dataset.artifact === state.selected && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
     ev.preventDefault();
-    $("say").requestSubmit();
+    const kind = state.index.get(state.selected)?.kind;
+    if (kind) renderView(state.selected, kind).catch(console.error);
+  }
+
+  const retry = ev.target.closest("[data-retry]");
+  if (!retry || retrying.has(retry.dataset.retry)) return;
+  const id = retry.dataset.retry;
+  const path = state.chat;
+  retrying.add(id);
+  retry.disabled = true;
+  try {
+    await call("chat_retry", { path, id });
+    await refreshChat(path);
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    retrying.delete(id);
+    if (path === state.chat) renderMessages();
+  }
+});
+
+function mentionRange() {
+  if (state.chat?.split("/").at(-1) !== "main.chat" || composer.selectionStart !== composer.selectionEnd) return null;
+  const cursor = composer.selectionStart;
+  const prefix = /(?:^|[^\w@])(@[a-z]*)$/i.exec(composer.value.slice(0, cursor))?.[1];
+  if (!prefix || prefix.length === mentionText.length || !mentionText.startsWith(prefix.toLowerCase())) return null;
+  const suffix = /^[a-z]*/i.exec(composer.value.slice(cursor))[0];
+  return { start: cursor - prefix.length, end: cursor + suffix.length };
+}
+
+function updateMention() {
+  mentionButton.hidden = !mentionRange();
+}
+
+function chooseMention() {
+  const range = mentionRange();
+  if (!range) return;
+  const end = composer.value[range.end] === " " ? range.end + 1 : range.end;
+  composer.setRangeText(`${mentionText} `, range.start, end, "end");
+  composer.focus();
+  updateMention();
+}
+
+composer.addEventListener("input", (ev) => {
+  if (!ev.isComposing) updateMention();
+});
+for (const event of ["focus", "click", "compositionend"]) composer.addEventListener(event, updateMention);
+composer.addEventListener("keyup", (ev) => {
+  if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(ev.key)) updateMention();
+});
+$("say").addEventListener("focusout", (ev) => {
+  if (!$("say").contains(ev.relatedTarget)) mentionButton.hidden = true;
+});
+mentionButton.addEventListener("click", chooseMention);
+mentionButton.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    composer.focus();
+    if (ev.key === "Escape") mentionButton.hidden = true;
+  }
+});
+composer.addEventListener("keydown", (ev) => {
+  if (ev.isComposing) return;
+  if (ev.key === "Escape" && !mentionButton.hidden) {
+    ev.preventDefault();
+    mentionButton.hidden = true;
+  } else if (ev.key === "ArrowDown" && !mentionButton.hidden) {
+    ev.preventDefault();
+    mentionButton.focus();
+  } else if (ev.key === "Enter" && !ev.shiftKey) {
+    ev.preventDefault();
+    if (mentionButton.hidden) $("say").requestSubmit();
+    else chooseMention();
   }
 });
 
@@ -202,19 +330,35 @@ function receive(message) {
 // ---- 事件流：别人说的话、树的变化 ----
 function listen() {
   const events = new EventSource("/events");
-  events.onmessage = (ev) => {
+  events.onopen = () => {
+    Promise.all([loadTree(), refreshChat(state.chat)]).catch(console.error);
+  };
+  events.onmessage = async (ev) => {
     const event = JSON.parse(ev.data);
     if (event.type !== "run.exited" || !event.result.ok) return;
-    if (event.operation === "chat_post") {
-      receive(event.result.value);
-      // 第一次在某个聊天里说话，树里多出这个聊天
-      if (!state.index.has(event.result.value.path)) loadTree();
+    const value = event.result.value;
+    try {
+      if (event.operation === "chat_post") {
+        receive(value);
+        // 第一次在某个聊天里说话，树里多出这个聊天
+        if (!state.index.has(value.path)) await loadTree();
+      } else if (event.operation === "chat_retry") {
+        await refreshChat(value.path);
+      } else if (event.operation === "chat_answer") {
+        await Promise.all([loadTree(), refreshChat(value.path)]);
+      } else if (event.operation === "tree_create") {
+        await loadTree();
+      }
+    } catch (err) {
+      console.error(err);
     }
-    if (event.operation === "tree_create") loadTree();
   };
 }
 
-$("me").addEventListener("click", askName);
+$("me").addEventListener("click", () => {
+  askName();
+  renderMessages();
+});
 $("me").textContent = state.name || "填名字";
 await loadTree();
 select(state.index.has(state.selected) ? state.selected : "");

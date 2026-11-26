@@ -9,3 +9,4 @@ export const port = Number(env.BUILDER_PORT || 8090);
 export const hostname = env.BUILDER_HOST || "127.0.0.1";
 /** 网关把调用者的身份放在哪个请求头里（网关怎么带还没定）；本机开发时网页自己带上填的名字 */
 export const userHeader = env.BUILDER_USER_HEADER || "x-builder-user";
+export const model = env.BUILDER_MODEL || env.MODEL || "deepseek/deepseek-flash";
