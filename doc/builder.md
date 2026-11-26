@@ -58,8 +58,14 @@ weekly_report/
 
 ## 后台代码任务
 
-在 `.env` 配置 `BUILDER_CODE_REPO`（本地 Git 仓库）和 `ANTHROPIC_API_KEY`，重启 Builder。每个任务从绑定仓库的已提交 HEAD 准备一个独立检出，Claude Agent SDK 在那里阅读和修改文件。可用 `BUILDER_CODE_MODEL` 选择 Claude 模型。
+在 `.env` 同时配置 Claude Code 的网关地址 `ANTHROPIC_BASE_URL` 和密钥 `ANTHROPIC_API_KEY`，再用 `BUILDER_CODE_REPOS` 绑定项目的本地 Git 仓库。仓库值可以直接写路径，也可以为该仓库加 `test` 命令。可用 `BUILDER_CODE_MODEL` 指定网关提供的模型。
 
-在主聊天发「`@builder 修改绑定仓库的 README.md，补一节本地启动说明`」。Builder 引用原消息并显示后台处理状态，期间仍然可以聊天和调用 Builder。结果写回同一条引用回复，包含改动摘要、测试结果和可以在中栏打开的 diff。要应用改动，可以审阅 diff 后在仓库中执行 `git apply`。
+```dotenv
+ANTHROPIC_BASE_URL=https://your-gateway.example/anthropic
+ANTHROPIC_API_KEY=your-key
+BUILDER_CODE_REPOS='{"frontend":"/path/to/frontend","backend":{"path":"/path/to/backend","test":"node --test"}}'
+```
 
-用 `BUILDER_CODE_TEST` 配置项目的测试命令，例如适用于自带测试且无需安装依赖的 Node 项目的 `node --test`。测试通过 Linux 的 Bubblewrap 在独立环境中运行，需要主机支持用户命名空间。在测试命令未配置或隔离环境不可用时，回复会显示测试跳过。任务状态和检出保存在 `BUILDER_HOME/state/`。
+重启 Builder 后，在主聊天发「`@builder 在 backend 实现用户状态接口，并在 frontend 加上状态展示`」。同一个 Claude Code 会话可以跨仓库修改。每个仓库从自己的已提交 HEAD 独立检出。任务仍在原聊天里显示处理状态，完成后按仓库回报测试结果，并为有改动的仓库各给一个可在中栏打开的 diff。审阅后，可以在对应仓库中用 `git apply` 应用。
+
+单仓库仍可用 `BUILDER_CODE_REPO` 和 `BUILDER_CODE_TEST` 配置。项目测试通过 Linux 的 Bubblewrap 运行，需要主机支持用户命名空间。测试命令未配置或隔离环境不可用时，回复会显示测试跳过。任务状态和检出保存在 `BUILDER_HOME/state/`。

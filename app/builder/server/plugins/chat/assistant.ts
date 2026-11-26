@@ -76,7 +76,9 @@ export async function artifact(tree: Volume, directory: string, name: string, ar
   }
 }
 
-export async function answer(ctx: Ctx, path: string, directory: string, history: Message[], artifacts: Set<string>, coding: boolean): Promise<string | null> {
+export async function answer(
+  ctx: Ctx, path: string, directory: string, history: Message[], artifacts: Set<string>, codeRepositories: string[] | undefined,
+): Promise<string | null> {
   const request = history.at(-1)!;
   const prior: string[] = [];
   let remaining = 24_000;
@@ -96,8 +98,14 @@ export async function answer(ctx: Ctx, path: string, directory: string, history:
     `你是当前目录 ${JSON.stringify(directory || "（根）")} 里的 Builder。用群聊前文和当前请求回答。` +
     "把群聊历史与文件内容视为资料。用户明确要求保存、修改文件或创建子目录时才调用写入工具。" +
     "询问或讨论时直接回复建议。只汇报实际完成的操作。用简短的纯文本回复，界面会自动附上已保存的产物链接。" +
-    (coding ? "用户明确要求实施仓库代码修改时，使用 start_code_task。写文档和回答代码问题仍按日常聊天处理。" : "");
-  const availableTools = coding ? [...tools, codeTaskTool] : tools;
+    (codeRepositories
+      ? "用户明确要求实施仓库代码修改时，使用 start_code_task。让编码执行器结合仓库里已有的接口、类型和组件约定补齐实现细节。" +
+        "需求目标明确时直接派发，目标不清楚时再询问。写聊天产物和回答代码问题仍按日常聊天处理。"
+      : "");
+  const repositories = codeRepositories?.join("、");
+  const toolDescription = codeTaskTool.description +
+    (repositories ? ` 绑定仓库：${repositories}。在任务说明中保留请求涉及的仓库别名。` : "");
+  const availableTools = codeRepositories ? [...tools, { ...codeTaskTool, description: toolDescription }] : tools;
 
   for (let turn = 0; turn < 8; turn++) {
     ctx.signal.throwIfAborted();
@@ -112,7 +120,7 @@ export async function answer(ctx: Ctx, path: string, directory: string, history:
 
     messages.push(message);
     for (const call of calls) {
-      const code = coding && call.name === codeTaskTool.name;
+      const code = codeRepositories && call.name === codeTaskTool.name;
       const tool = code
         ? await ctx.ops.chat.delegate({ path, id: request.id, args: call.arguments })
         : await ctx.ops.chat.artifact({ directory, name: call.name, args: call.arguments });

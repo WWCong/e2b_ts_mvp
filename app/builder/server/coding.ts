@@ -1,24 +1,32 @@
 import type { HookCallback } from "@anthropic-ai/claude-agent-sdk";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, realpath, rename, rm } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 export type CodingRequest = { id: string; task: string; sessionId?: string };
-export type CodingResult = { summary: string; diff: string; tests: string };
+export type CodingResult = { summary: string; repositories: { name: string; diff: string; tests: string }[] };
 export type CodingExecutor = {
   run(request: CodingRequest, options: { signal: AbortSignal; onSession: (id: string) => Promise<void> }): Promise<CodingResult>;
 };
 
-type CodingConfig = { repo: string; root: string; model?: string; test?: string };
+export type CodingConfig = {
+  repos: { name: string; path: string; test?: string }[];
+  root: string;
+  model?: string;
+  baseUrl: string;
+  apiKey: string;
+};
+type Repository = CodingConfig["repos"][number];
+type Snapshot = Pick<Repository, "name" | "path"> & { head: string };
+type Checkout = { name: string; directory: string; test?: string };
+type Job = { cwd: string; profile: string; checkouts: Checkout[] };
+
 const exec = promisify(execFile);
 const fileTools = ["Read", "Edit", "Write", "Glob", "Grep"];
 const systemEnv = ["PATH", "LANG", "LC_ALL", "SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "TMPDIR"];
-const providerEnv = [
-  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
-  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
-];
+const transportEnv = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"];
 const nullDevice = process.platform === "win32" ? "NUL" : "/dev/null";
 
 function environment(names: string[]) {
@@ -48,20 +56,24 @@ async function git(cwd: string, args: string[], signal: AbortSignal, extraEnv = 
   return stdout;
 }
 
-async function prepareWorktree(repo: string, directory: string, resume: boolean, signal: AbortSignal) {
-  const worktree = join(directory, "worktree");
+async function headOf(repo: string, signal: AbortSignal) {
+  return (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim();
+}
+
+async function prepareWorktree(repo: string, worktree: string, pinned: string | undefined, resume: boolean, signal: AbortSignal) {
   const existing = await stat(worktree);
   if (existing) {
     if (!existing.isDirectory() || resolve((await git(worktree, ["rev-parse", "--show-toplevel"], signal)).trim()) !== worktree) {
       throw new Error("Claude Code 的工作区不可用。");
     }
+    if (pinned && await headOf(worktree, signal) !== pinned) throw new Error("Claude Code 的工作区基线已变更。");
     return worktree;
   }
   if (resume) throw new Error("无法恢复 Claude Code 会话，原工作区不存在。");
 
   // 独立的本地 Git 工作区。只从源仓库读取已提交的 HEAD，不注册到源仓库，也不添加远端。
-  const head = (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim();
-  const staging = await mkdtemp(join(directory, "checkout-"));
+  const head = pinned ?? await headOf(repo, signal);
+  const staging = await mkdtemp(join(dirname(worktree), "checkout-"));
   try {
     await git(staging, ["init", "--quiet", "--template="], signal);
     await git(staging, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", repo, head], signal);
@@ -73,33 +85,98 @@ async function prepareWorktree(repo: string, directory: string, resume: boolean,
   return worktree;
 }
 
-async function pathAllowed(worktree: string, input: unknown, rootAllowed: boolean) {
-  if (typeof input !== "string" || !input || input.includes("\0") || input.split(/[\\/]/).includes("..")) return false;
-  const path = relative(worktree, resolve(worktree, input));
-  if (!path) return rootAllowed;
-  if (isAbsolute(path) || path === ".." || path.startsWith(".." + sep)) return false;
-  let current = worktree;
-  for (const part of path.split(sep)) {
-    if (part.toLowerCase() === ".git") return false;
-    current = join(current, part);
-    // 不跟随工作区里的符号链接。新文件和新目录允许尚不存在。
-    if ((await stat(current))?.isSymbolicLink()) return false;
+function keyOf(...parts: string[]) {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+async function privateDirectory(path: string) {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  if (await realpath(path) !== path) throw new Error("Claude Code 的任务目录不可用。");
+}
+
+async function prepareJob(root: string, repos: Repository[], request: CodingRequest, signal: AbortSignal): Promise<Job> {
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  root = await realpath(root);
+  const directory = join(root, keyOf("repositories", request.id));
+  if (await stat(directory)) await privateDirectory(directory);
+  const manifestPath = join(directory, "repositories.json");
+  const manifest = await stat(manifestPath);
+  let snapshots: Snapshot[];
+
+  if (manifest) {
+    if (!manifest.isFile()) throw new Error("Claude Code 的仓库记录不可用。");
+    snapshots = JSON.parse(await readFile(manifestPath, "utf8")) as Snapshot[];
+    if (!Array.isArray(snapshots) || !snapshots.length ||
+      snapshots.some((snapshot) => !snapshot || !repos.some((repo) => repo.name === snapshot.name && repo.path === snapshot.path) ||
+        typeof snapshot.head !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(snapshot.head))) {
+      throw new Error("Claude Code 的仓库配置与该任务的记录不一致。");
+    }
+  } else {
+    // 旧版的 cwd 与会话文件夹保留原址，Claude Code 按该 cwd 查找已有会话。
+    for (const repo of repos) {
+      const legacy = join(root, keyOf(repo.path, request.id));
+      const worktree = join(legacy, "worktree");
+      if (!await stat(worktree)) continue;
+      if (await realpath(legacy) !== legacy) throw new Error("Claude Code 的旧任务目录不可用。");
+      await prepareWorktree(repo.path, worktree, undefined, true, signal);
+      return { cwd: worktree, profile: join(legacy, "session"), checkouts: [{ name: repo.name, directory: worktree, test: repo.test }] };
+    }
+    if (request.sessionId) throw new Error("无法恢复 Claude Code 会话，原仓库记录不存在。");
+
+    await privateDirectory(directory);
+    snapshots = await Promise.all(repos.map(async ({ name, path }) => ({ name, path, head: await headOf(path, signal) })));
+    const stage = await mkdtemp(join(directory, "manifest-"));
+    try {
+      const file = join(stage, "repositories.json");
+      await writeFile(file, JSON.stringify(snapshots), { mode: 0o600 });
+      await rename(file, manifestPath);
+    } finally {
+      await rm(stage, { recursive: true, force: true });
+    }
   }
-  return true;
+
+  const cwd = join(directory, "worktrees");
+  await privateDirectory(cwd);
+  const checkouts: Checkout[] = [];
+  for (const snapshot of snapshots) {
+    const worktree = join(cwd, snapshot.name);
+    await prepareWorktree(snapshot.path, worktree, snapshot.head, Boolean(request.sessionId), signal);
+    checkouts.push({ name: snapshot.name, directory: worktree, test: repos.find((repo) => repo.name === snapshot.name)?.test });
+  }
+  return { cwd, profile: join(directory, "session"), checkouts };
+}
+
+async function pathAllowed(job: Job, input: unknown, rootAllowed: boolean) {
+  if (typeof input !== "string" || !input || input.includes("\0") || input.split(/[\\/]/).includes("..")) return false;
+  const target = resolve(job.cwd, input);
+  for (const checkout of job.checkouts) {
+    const path = relative(checkout.directory, target);
+    if (isAbsolute(path) || path === ".." || path.startsWith(".." + sep)) continue;
+    if (!path) return rootAllowed;
+    let current = checkout.directory;
+    for (const part of path.split(sep)) {
+      if (part.toLowerCase() === ".git") return false;
+      current = join(current, part);
+      // 不跟随工作区里的符号链接。新文件和新目录允许尚不存在。
+      if ((await stat(current))?.isSymbolicLink()) return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 function searchGlobAllowed(value: unknown) {
   return value === undefined || (typeof value === "string" && !isAbsolute(value) && !value.includes("\\") && !value.split("/").includes(".."));
 }
 
-function restrictTools(worktree: string): HookCallback {
+function restrictTools(job: Job): HookCallback {
   return async (input) => {
     if (input.hook_event_name !== "PreToolUse") return {};
     const tool = input.tool_name;
     const args = input.tool_input as Record<string, unknown> | undefined;
     try {
-      if ((tool === "Read" || tool === "Edit" || tool === "Write") && await pathAllowed(worktree, args?.file_path, false)) return {};
-      if ((tool === "Glob" || tool === "Grep") && await pathAllowed(worktree, args?.path ?? ".", true) &&
+      if ((tool === "Read" || tool === "Edit" || tool === "Write") && await pathAllowed(job, args?.file_path, false)) return {};
+      if ((tool === "Glob" || tool === "Grep") && await pathAllowed(job, args?.path ?? ".", true) &&
         searchGlobAllowed(tool === "Glob" ? args?.pattern : args?.glob)) return {};
     } catch {
       // 无法确认路径时拒绝这次调用。
@@ -114,22 +191,22 @@ function restrictTools(worktree: string): HookCallback {
   };
 }
 
-const instructions = [
-  "你是 Builder 的 Claude Code 编码执行器。按当前请求在这个独立 Git 工作区中完成代码修改。",
-  "使用文件工具查看和编辑项目文件。项目验证由宿主按配置执行，禁止声称运行了没有执行的测试。",
-  "请用简短中文总结实际完成的更改和还存在的限制。宿主会生成 Git diff。",
-].join("\n");
+function instructions(job: Job) {
+  return [
+    "你是 Builder 的 Claude Code 编码执行器。按当前请求在列出的独立 Git 工作区中完成代码修改。",
+    "仓库别名与相对当前目录的工作区路径：",
+    ...job.checkouts.map(({ name, directory }) => "- " + name + "：" + (relative(job.cwd, directory) || ".")),
+    "使用文件工具查看和编辑项目文件。Glob 和 Grep 的 path 参数应指向上述仓库路径。项目验证由宿主按配置执行，禁止声称运行了没有执行的测试。",
+    "请用简短中文总结实际完成的更改和还存在的限制。宿主会分别为仓库生成 Git diff。",
+  ].join("\n");
+}
 
 async function runClaude(
-  worktree: string, profile: string, model: string | undefined, request: CodingRequest,
+  job: Job, config: CodingConfig, request: CodingRequest,
   { signal, onSession }: Parameters<CodingExecutor["run"]>[1],
 ) {
-  const credentials = environment(providerEnv);
-  if (!credentials.ANTHROPIC_API_KEY && !credentials.ANTHROPIC_AUTH_TOKEN) {
-    throw new Error("Claude Code 缺少认证，请配置 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN。");
-  }
-  await mkdir(profile, { recursive: true, mode: 0o700 });
-  if (await realpath(profile) !== profile) throw new Error("Claude Code 的会话目录不可用。");
+  const { profile } = job;
+  await privateDirectory(profile);
 
   const controller = new AbortController();
   const abort = () => controller.abort(signal.reason);
@@ -140,13 +217,14 @@ async function runClaude(
     const stream = query({
       prompt: (request.sessionId ? "继续处理当前编码任务。检查现有工作区，保留已完成的修改。" : "请处理以下编码任务。") + "\n\n" + request.task,
       options: {
-        cwd: worktree,
+        cwd: job.cwd,
         projectConfigRoot: profile,
-        model,
+        model: config.model,
         resume: request.sessionId,
         abortController: controller,
         env: {
-          ...environment(systemEnv), ...credentials,
+          ...environment(systemEnv), ...environment(transportEnv),
+          ANTHROPIC_BASE_URL: config.baseUrl, ANTHROPIC_API_KEY: config.apiKey,
           HOME: profile, USERPROFILE: profile, CLAUDE_CONFIG_DIR: profile,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
         },
@@ -158,8 +236,8 @@ async function runClaude(
         disallowedTools: ["Bash", "PowerShell", "Agent", "Task", "Workflow", "WebSearch", "WebFetch"],
         permissionMode: "dontAsk",
         permissionPrompts: "none",
-        hooks: { PreToolUse: [{ hooks: [restrictTools(worktree)] }] },
-        systemPrompt: instructions,
+        hooks: { PreToolUse: [{ hooks: [restrictTools(job)] }] },
+        systemPrompt: instructions(job),
         maxTurns: 40,
         stderr: () => {},
       },
@@ -234,7 +312,6 @@ async function projectTests(worktree: string, command: string | undefined, signa
 }
 
 export function createCodingExecutor(config: CodingConfig): CodingExecutor {
-  const repoPath = resolve(config.repo);
   const root = resolve(config.root);
   const active = new Set<string>();
 
@@ -243,31 +320,33 @@ export function createCodingExecutor(config: CodingConfig): CodingExecutor {
       const deadline = AbortSignal.timeout(20 * 60_000);
       const signal = AbortSignal.any([options.signal, deadline]);
       signal.throwIfAborted();
-      const repo = await realpath(repoPath).catch(() => { throw new Error("Claude Code 的项目仓库不存在。"); });
-      const key = createHash("sha256").update(JSON.stringify([repo, request.id])).digest("hex");
-      if (active.has(key)) throw new Error("Claude Code 正在处理这条请求。");
-      active.add(key);
+      if (active.has(request.id)) throw new Error("Claude Code 正在处理这条请求。");
+      active.add(request.id);
       try {
-        await mkdir(root, { recursive: true, mode: 0o700 });
-        const directory = join(await realpath(root), key);
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        if (await realpath(directory) !== directory) throw new Error("Claude Code 的任务目录不可用。");
-        const worktree = await prepareWorktree(repo, directory, Boolean(request.sessionId), signal).catch(() => {
+        const repos = await Promise.all(config.repos.map(async (repo) => {
+          const path = resolve(repo.path);
+          return { ...repo, path: await realpath(path).catch(() => path) };
+        }));
+        const job = await prepareJob(root, repos, request, signal).catch(() => {
           signal.throwIfAborted();
-          throw new Error("无法准备 Claude Code 的 Git 工作区，请检查仓库与任务目录。");
+          throw new Error("无法准备 Claude Code 的 Git 工作区，请检查仓库配置和原任务目录。");
         });
-        const summary = await runClaude(worktree, join(directory, "session"), config.model, request, { ...options, signal });
-        const diff = await diffOf(worktree, directory, signal).catch(() => {
-          signal.throwIfAborted();
-          throw new Error("无法生成 Claude Code 的 Git diff。");
-        });
-        const tests = await projectTests(worktree, config.test, signal);
-        return { summary: summary || "Claude Code 已处理任务。", diff, tests };
+        const summary = await runClaude(job, config, request, { ...options, signal });
+        const repositories: CodingResult["repositories"] = [];
+        for (const checkout of job.checkouts) {
+          const diff = await diffOf(checkout.directory, dirname(job.profile), signal).catch(() => {
+            signal.throwIfAborted();
+            throw new Error("无法生成仓库 " + checkout.name + " 的 Git diff。");
+          });
+          const tests = await projectTests(checkout.directory, checkout.test, signal);
+          repositories.push({ name: checkout.name, diff, tests });
+        }
+        return { summary: summary || "Claude Code 已处理任务。", repositories };
       } catch (error) {
         if (deadline.aborted) throw new Error("Claude Code 任务超时。");
         throw error;
       } finally {
-        active.delete(key);
+        active.delete(request.id);
       }
     },
   };

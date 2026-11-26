@@ -5,21 +5,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Kernel, loadPlugin, type HarnessEvent, type Llm } from "stdlib";
 import { localDir } from "stdlib/infra/volume";
-import type { CodingExecutor, CodingRequest } from "../../coding";
+import type { CodingExecutor, CodingRequest, CodingResult } from "../../coding";
 
 const path = "feat_x/main.chat";
 const task = "给登录按钮加加载状态";
-const diff = "diff --git a/login.ts b/login.ts\n--- a/login.ts\n+++ b/login.ts\n@@ -1 +1 @@\n-idle\n+loading\n";
 const modelPlugin = join(import.meta.dir, "../../../../mvp/server/plugins/model");
 
-const finished = { summary: "已添加加载状态。", diff, tests: "登录测试通过。" };
+const frontend = {
+  name: "frontend",
+  diff: "diff --git a/login.ts b/login.ts\n--- a/login.ts\n+++ b/login.ts\n@@ -1 +1 @@\n-idle\n+loading\n",
+  tests: "登录界面测试通过。",
+};
+const backend = {
+  name: "backend",
+  diff: "diff --git a/auth.ts b/auth.ts\n--- a/auth.ts\n+++ b/auth.ts\n@@ -1 +1 @@\n-200\n+202\n",
+  tests: "认证接口测试通过。",
+};
+const finished: CodingResult = { summary: "已添加加载状态。", repositories: [frontend, backend] };
 const delegate = (...callIds: string[]) =>
   fauxAssistantMessage(
     callIds.map((id) => fauxToolCall("start_code_task", { task }, { id })),
     { stopReason: "toolUse" },
   );
 
-async function boot(root: string, complete: Llm["complete"], coding?: CodingExecutor) {
+async function boot(root: string, complete: Llm["complete"], coding?: CodingExecutor, codeRepositories?: string[]) {
   const workspace = localDir(join(root, "tree"));
   const state = localDir(join(root, "state"));
   await workspace.open();
@@ -31,7 +40,7 @@ async function boot(root: string, complete: Llm["complete"], coding?: CodingExec
     if (event.type === "run.exited") exits.push(event);
   });
   await loadPlugin(kernel, modelPlugin, {}, { llm: { name: "test", complete } });
-  await loadPlugin(kernel, import.meta.dir, { coding }, { workspace, state });
+  await loadPlugin(kernel, import.meta.dir, { coding, codeRepositories }, { workspace, state });
   await kernel.boot();
 
   const outside = kernel.outside("test");
@@ -57,19 +66,23 @@ async function boot(root: string, complete: Llm["complete"], coding?: CodingExec
   };
 }
 
-test("房间继续聊天和使用 @builder，代码任务单独完成并链接 diff", async () => {
+test("房间继续聊天和使用 @builder，一个后台任务汇报多个仓库的 diff 和测试", async () => {
   const root = await mkdtemp(join(tmpdir(), "builder-code-"));
   const releaseCode = Promise.withResolvers<void>();
   const requests: CodingRequest[] = [];
   const app = await boot(
     root,
-    async ({ messages, tools }) => {
+    async ({ messages, tools, systemPrompt }) => {
       const content = messages[0]?.content;
       if (typeof content === "string" && content.includes("先回答聊天问题")) {
         return fauxAssistantMessage([fauxText("可以继续讨论。")]);
       }
       if (messages.length > 1) return fauxAssistantMessage([fauxText("已委派。")]);
-      expect(tools?.map((tool) => tool.name)).toContain("start_code_task");
+      const codeTool = tools?.find((tool) => tool.name === "start_code_task");
+      expect(codeTool).toBeDefined();
+      for (const { name } of finished.repositories) {
+        expect(`${systemPrompt}\n${codeTool?.description}`).toContain(name);
+      }
       return delegate("code-1", "code-2");
     },
     {
@@ -79,6 +92,7 @@ test("房间继续聊天和使用 @builder，代码任务单独完成并链接 d
         return finished;
       },
     },
+    finished.repositories.map((repo) => repo.name),
   );
   try {
     const original = await app.post(`@builder ${task}`);
@@ -101,17 +115,20 @@ test("房间继续聊天和使用 @builder，代码任务单独完成并链接 d
 
     releaseCode.resolve();
     expect(await app.waitForExit("chat_code")).toMatchObject({ result: { ok: true, value: { path } } });
-    const artifact = `feat_x/code-${original.id}.diff`;
+    const artifacts = finished.repositories.map(({ name }) => `feat_x/code-${original.id}-${name}.diff`);
     const chat = await app.read();
-    const messages = chat.ok ? (chat.value as { replyTo?: string; text: string }[]) : [];
+    const messages = chat.ok ? (chat.value as { replyTo?: string; text: string; artifacts?: string[] }[]) : [];
     const replies = messages.filter((message) => message.replyTo === original.id);
-    expect(replies).toMatchObject([
-      { role: "builder", codeStatus: "done", artifacts: [artifact] },
-    ]);
+    expect(replies).toMatchObject([{ role: "builder", codeStatus: "done" }]);
+    expect([...(replies[0]?.artifacts ?? [])].sort()).toEqual(artifacts.sort());
     expect(replies[0]?.text).toContain(finished.summary);
-    expect(replies[0]?.text).toContain(finished.tests);
     expect(requests).toMatchObject([{ id: original.id, task: expect.stringContaining(task) }]);
-    expect(new TextDecoder().decode(await app.workspace.read(artifact))).toBe(diff);
+    for (const repo of finished.repositories) {
+      expect(replies[0]?.text).toContain(repo.name);
+      expect(replies[0]?.text).toContain(repo.tests);
+      const saved = await app.workspace.read(`feat_x/code-${original.id}-${repo.name}.diff`);
+      expect(new TextDecoder().decode(saved)).toBe(repo.diff);
+    }
   } finally {
     releaseCode.resolve();
     await app.close();
@@ -161,7 +178,7 @@ test("重启时后台代码任务使用已持久化的会话 ID 恢复", async (
     current = await boot(root, async () => { throw new Error("对话应从日志恢复"); }, {
       async run(request) {
         resumedRequests.push(request);
-        return finished;
+        return { summary: finished.summary, repositories: [frontend] };
       },
     });
     await current.waitForExit("chat_code");
@@ -175,6 +192,8 @@ test("重启时后台代码任务使用已持久化的会话 ID 恢复", async (
         { role: "builder", replyTo: original.id, codeStatus: "done", artifacts: [`feat_x/code-${original.id}.diff`] },
       ],
     });
+    const saved = await current.workspace.read(`feat_x/code-${original.id}.diff`);
+    expect(new TextDecoder().decode(saved)).toBe(frontend.diff);
   } finally {
     await current.close();
     await rm(root, { force: true, recursive: true });

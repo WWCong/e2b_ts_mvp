@@ -18,6 +18,8 @@ export type Message = {
   artifacts?: string[];
 };
 type StoredMessage = Message & { builderAttempt?: string };
+/** 旧任务的结果已经存盘，恢复发布时仍能生成原有的单仓库 diff。 */
+type StoredCodeResult = CodingResult | { summary: string; diff: string; tests: string };
 type CodeTask = {
   id: string;
   path: string;
@@ -26,7 +28,7 @@ type CodeTask = {
   sessionId?: string;
 } & (
   { status: "running" } |
-  { status: "done"; result: CodingResult } |
+  { status: "done"; result: StoredCodeResult } |
   { status: "failed" }
 );
 
@@ -48,7 +50,9 @@ function serialByPath() {
   };
 }
 
-export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding }: { coding?: CodingExecutor } = {}, { workspace: tree, store }) => {
+type ChatConfig = { coding?: CodingExecutor; codeRepositories?: string[] };
+
+export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, codeRepositories = [] }: ChatConfig = {}, { workspace: tree, store }) => {
   if (coding && !store) throw new Error("Builder code tasks require a state volume");
   const writeChat = serialByPath();
   const answerChat = serialByPath();
@@ -75,11 +79,19 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding }: {
     let text = "Claude Code 正在处理代码任务。";
     if (job.status === "failed") text = "Claude Code 没能完成这次代码任务。检查编码服务配置后，可以重新发送请求。";
     if (job.status === "done") {
-      const { summary, diff, tests } = job.result;
-      text = `${summary.trim() || "Claude Code 已完成代码任务。"}${diff ? "" : "\n\n没有文件改动。"}\n\n测试\n${tests}`;
-      if (diff) {
-        const directory = structureOf(job.path);
-        const file = `code-${job.id}.diff`;
+      const result = job.result;
+      const repositories = "repositories" in result ? result.repositories : [{ name: "repo", diff: result.diff, tests: result.tests }];
+      const multiple = repositories.length > 1;
+      const reports = repositories.map(({ name, diff, tests }) => {
+        const status = diff ? tests : `没有文件改动。 ${tests}`;
+        return multiple ? `${name}：${status}` : status;
+      });
+      text = `${result.summary.trim() || "Claude Code 已完成代码任务。"}\n\n测试\n${reports.join("\n")}`;
+      const directory = structureOf(job.path);
+      for (const { name, diff } of repositories) {
+        if (!diff) continue;
+        const suffix = multiple ? `-${name}` : "";
+        const file = `code-${job.id}${suffix}.diff`;
         const path = directory ? `${directory}/${file}` : file;
         await tree.write(path, diff);
         artifacts.push(path);
@@ -185,7 +197,7 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding }: {
           const artifacts = new Set(request.artifacts);
           let text: string | null | undefined;
           try {
-            text = await answer(ctx, path, structureOf(path), history.slice(0, index + 1), artifacts, Boolean(coding));
+            text = await answer(ctx, path, structureOf(path), history.slice(0, index + 1), artifacts, coding ? codeRepositories : undefined);
           } catch {
             ctx.signal.throwIfAborted();
           }

@@ -14,13 +14,15 @@ import { join } from "node:path";
 import { host } from "stdlib";
 import { piLlm } from "stdlib/infra/llm";
 import { localDir } from "stdlib/infra/volume";
-import { codeModel, codeRepo, codeTest, home, hostname, model, port, userHeader } from "../config";
+import { home, hostname, model, port, readCodingConfig, userHeader } from "../config";
 import { createCodingExecutor } from "./coding";
 
 const plugin = (name: string) => join(import.meta.dir, "plugins", name);
 const tree = join(home, "tree");
 const state = join(home, "state");
-const coding = codeRepo ? createCodingExecutor({ repo: codeRepo, root: join(state, "code"), model: codeModel, test: codeTest }) : undefined;
+const codingConfig = readCodingConfig(process.env);
+const coding = codingConfig ? createCodingExecutor({ ...codingConfig, root: join(state, "code") }) : undefined;
+const codeRepositories = codingConfig?.repos.map((repo) => repo.name);
 
 await host({
   infra: {
@@ -28,7 +30,7 @@ await host({
     workspace: localDir(tree),
     state: localDir(state),
   },
-  plugins: [join(import.meta.dir, "../../mvp/server/plugins/model"), plugin("tree"), [plugin("chat"), { coding }]],
+  plugins: [join(import.meta.dir, "../../mvp/server/plugins/model"), plugin("tree"), [plugin("chat"), { coding, codeRepositories }]],
   serve: {
     http: {
       port,
