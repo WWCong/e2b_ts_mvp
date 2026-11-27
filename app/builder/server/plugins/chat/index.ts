@@ -2,9 +2,10 @@
 
 import { z } from "zod";
 import { op, opaque, plugin, type Ctx } from "stdlib";
-import type { CodingExecutor, CodingResult } from "../../coding";
+import { sanitizeCodingText, type CodingExecutor, type CodingResult } from "../../coding";
 import { treePath } from "../tree";
 import { answer, artifact, codeTaskArgs } from "./assistant";
+import { recoverCode, type RecoveryDecision } from "./supervision";
 
 export type Message = {
   id: string;
@@ -13,6 +14,7 @@ export type Message = {
   at: number;
   builderStatus?: "pending" | "failed" | "done";
   codeStatus?: CodeTask["status"];
+  codeTaskId?: string;
   role?: "builder";
   replyTo?: string;
   artifacts?: string[];
@@ -20,16 +22,33 @@ export type Message = {
 type StoredMessage = Message & { builderAttempt?: string };
 /** 旧任务的结果已经存盘，恢复发布时仍能生成原有的单仓库 diff。 */
 type StoredCodeResult = CodingResult | { summary: string; diff: string; tests: string };
+type TraceEvent = { id: string; at: number; actor: "builder" | "claude" | "system"; kind: string; text: string };
+type CodeRun = {
+  task: string;
+  result?: CodingResult;
+  error?: { code: string; retryable: boolean; message: string };
+  recoveryContext?: TraceEvent[];
+  recovery?: RecoveryDecision;
+};
 type CodeTask = {
   id: string;
   path: string;
   dispatchId: string;
   task: string;
   sessionId?: string;
+  runs?: CodeRun[];
+  startedAt?: number;
+  maxAttempts?: number;
+  budgetUsd?: number;
+  spentUsd?: number;
+  sessionCostUsd?: number;
+  timeoutMinutes?: number;
+  humanReason?: string;
 } & (
   { status: "running" } |
   { status: "done"; result: StoredCodeResult } |
-  { status: "failed" }
+  { status: "failed" } |
+  { status: "needs_input"; result?: StoredCodeResult }
 );
 
 /** 聊天的路径：某个结构下的 名字.chat */
@@ -50,9 +69,17 @@ function serialByPath() {
   };
 }
 
-type ChatConfig = { coding?: CodingExecutor; codeRepositories?: string[] };
+type ChatConfig = {
+  coding?: CodingExecutor;
+  codeRepositories?: string[];
+  codeMaxAttempts?: number;
+  codeTimeoutMinutes?: number;
+  codeBudgetUsd?: number;
+};
 
-export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, codeRepositories = [] }: ChatConfig = {}, { workspace: tree, store }) => {
+export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
+  coding, codeRepositories = [], codeMaxAttempts = 3, codeTimeoutMinutes = 20, codeBudgetUsd,
+}: ChatConfig = {}, { workspace: tree, store }) => {
   if (coding && !store) throw new Error("Builder code tasks require a state volume");
   const writeChat = serialByPath();
   const answerChat = serialByPath();
@@ -73,12 +100,32 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, cod
     return JSON.parse(new TextDecoder().decode(await store.read(file))) as CodeTask;
   };
   const saveCode = (job: CodeTask) => store!.write(codeFile(job.id), JSON.stringify(job));
+  const traceQueue = serialByPath();
+  const clean = (text: string) => coding?.sanitize?.(text) ?? sanitizeCodingText(text);
+  const traceFile = (id: string) => `code/${id}.trace.json`;
+  const readTrace = async (id: string): Promise<TraceEvent[]> => {
+    if (!store || !(await store.stat(traceFile(id)))) return [];
+    return JSON.parse(new TextDecoder().decode(await store.read(traceFile(id)))) as TraceEvent[];
+  };
+  async function record(ctx: Ctx, job: CodeTask, actor: TraceEvent["actor"], kind: string, text: string, key?: string) {
+    await traceQueue(job.id, async () => {
+      const events = await readTrace(job.id);
+      if (key && events.some((event) => event.id === key)) return;
+      const safe = clean(text);
+      const visible = kind === "dispatch" || safe.length <= 32_000 ? safe : safe.slice(0, 32_000) + "\n[输出已截断]";
+      events.push({ id: key ?? crypto.randomUUID(), at: Date.now(), actor, kind, text: visible });
+      await store!.write(traceFile(job.id), JSON.stringify(events));
+    });
+    ctx.log("info", JSON.stringify({ type: "code.progress", path: job.path, id: job.id }));
+  }
 
   async function publishCode(job: CodeTask) {
     const artifacts: string[] = [];
     let text = "Claude Code 正在处理代码任务。";
+    if (job.runs && job.runs.length > 1) text = `Claude Code 正在继续处理代码任务（第 ${job.runs.length} 次执行）。`;
     if (job.status === "failed") text = "Claude Code 没能完成这次代码任务。检查编码服务配置后，可以重新发送请求。";
-    if (job.status === "done") {
+    if (job.status === "needs_input") text = `需要你处理\n${job.humanReason || "任务遇到需要人工处理的问题。"}`;
+    if ((job.status === "done" || job.status === "needs_input") && job.result) {
       const result = job.result;
       const repositories = "repositories" in result ? result.repositories : [{ name: "repo", diff: result.diff, tests: result.tests }];
       const multiple = repositories.length > 1;
@@ -86,7 +133,10 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, cod
         const status = diff ? tests : `没有文件改动。 ${tests}`;
         return multiple ? `${name}：${status}` : status;
       });
-      text = `${result.summary.trim() || "Claude Code 已完成代码任务。"}\n\n测试\n${reports.join("\n")}`;
+      const summary = clean(result.summary.trim() || "Claude Code 已处理代码任务。");
+      text = job.status === "needs_input"
+        ? `${text}\n\n已有成果\n${summary}\n\n测试\n${reports.join("\n")}`
+        : `${summary}\n\n测试\n${reports.join("\n")}`;
       const directory = structureOf(job.path);
       for (const { name, diff } of repositories) {
         if (!diff) continue;
@@ -103,7 +153,7 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, cod
       const previous = messages.find((message) => message.id === id);
       if (job.status === "running" && previous?.codeStatus && previous.codeStatus !== "running") return;
       const reply: Message = {
-        id, author: "Builder", role: "builder", replyTo: job.id, codeStatus: job.status, text, at: previous?.at ?? Date.now(),
+        id, author: "Builder", role: "builder", replyTo: job.id, codeStatus: job.status, codeTaskId: job.id, text: clean(text), at: previous?.at ?? Date.now(),
         ...(artifacts.length ? { artifacts } : {}),
       };
       if (previous) messages[messages.indexOf(previous)] = reply;
@@ -136,6 +186,18 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, cod
         input: z.object({ path: chatPath }),
         output: z.array(opaque<Message>()),
         impl: async (_ctx, { path }) => (await load(path)).map(publicMessage),
+      }),
+
+      trace: op({
+        api: true,
+        usage: "查看当前聊天中一个代码任务的派单、执行、报错和恢复记录",
+        input: z.object({ path: chatPath, id: z.uuid() }),
+        output: opaque<{ events: TraceEvent[] }>(),
+        impl: async (_ctx, { path, id }) => {
+          const job = await loadCode(id);
+          if (!job || job.path !== path) throw new Error("当前聊天里找不到这个代码任务");
+          return { events: await readTrace(id) };
+        },
       }),
 
       post: op({
@@ -186,7 +248,7 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, cod
 
       answer: op({
         input: requestInput.extend({ attempt: z.string().min(1) }),
-        only: ["model_complete", "chat_artifact", "chat_delegate"],
+        only: ["model_complete", "chat_artifact", "chat_delegate", "chat_inspect"],
         impl: (ctx, { path, id, attempt }) => answerChat(path, async () => {
           ctx.signal.throwIfAborted();
           const history = await load(path);
@@ -225,6 +287,21 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, cod
         impl: (_ctx, { directory, name, args }) => artifact(tree, directory, name, args),
       }),
 
+      inspect: op({
+        input: z.object({ path: chatPath, args: z.unknown() }),
+        impl: async (_ctx, { path, args }): Promise<{ text: string }> => {
+          const { id } = z.object({ id: z.uuid().optional() }).parse(args);
+          const taskId = id ?? (await load(path)).findLast((message) => message.codeTaskId)?.codeTaskId;
+          const job = taskId && await loadCode(taskId);
+          if (!job || job.path !== path) throw new Error("当前聊天里找不到这个代码任务");
+          return { text: JSON.stringify({
+            id: job.id, status: job.status, task: clean(job.task), humanReason: job.humanReason,
+            attempts: job.runs?.length ?? 0, spentUsd: job.spentUsd, budgetUsd: job.budgetUsd,
+            recentEvents: (await readTrace(job.id)).slice(-16),
+          }) };
+        },
+      }),
+
       delegate: op({
         input: z.object({ path: chatPath, id: z.uuid(), args: z.unknown() }),
         only: ["chat_code"],
@@ -235,11 +312,17 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, cod
           if (!job) {
             const request = (await load(path)).find((message) => message.id === id);
             if (request?.builderStatus !== "pending") throw new Error("找不到仍在处理的原始请求");
-            job = { id, path, dispatchId: ctx.runId, task: `用户请求：${request.text}\n\n任务说明：${task}`, status: "running" };
+            job = {
+              id, path, dispatchId: ctx.runId, task: `用户请求：${request.text}\n\n任务说明：${task}`, status: "running",
+              startedAt: Date.now(), maxAttempts: codeMaxAttempts, timeoutMinutes: codeTimeoutMinutes, budgetUsd: codeBudgetUsd,
+            };
             await saveCode(job);
           }
           if (job.dispatchId !== ctx.runId) return { path, text: "该请求已经有一个代码任务" };
-          if (job.status === "running") await publishCode(job);
+          if (job.status === "running") {
+            await record(ctx, job, "builder", "dispatch", job.task, `${id}-dispatch-0`);
+            await publishCode(job);
+          }
           const spawned = await ctx.spawn("chat_code", { id });
           if (!spawned.ok) {
             ctx.signal.throwIfAborted();
@@ -253,30 +336,141 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({ coding, cod
 
       code: op({
         input: z.object({ id: z.uuid() }),
-        only: [],
-        impl: async (ctx, { id }) => {
+        only: ["chat_recover"],
+        impl: async (ctx, { id }): Promise<{ path: string }> => {
           let job = await loadCode(id);
           if (!coding || !job) throw new Error("找不到代码执行器或任务");
-          if (job.status === "running") {
-            const running = job;
-            try {
-              const result = await coding.run({ id, task: running.task, sessionId: running.sessionId }, {
-                signal: ctx.signal,
-                onSession: async (sessionId) => {
-                  running.sessionId = sessionId;
-                  await saveCode(running);
-                },
-              });
-              job = { ...running, status: "done", result };
-            } catch {
+          // 重放时按原顺序走完已记录的恢复调用，让内核回送相同的主 Agent 决策。
+          if (job.status !== "running" && !job.runs?.length) {
+            await publishCode(job);
+            return { path: job.path };
+          }
+          job.startedAt ??= Date.now();
+          job.maxAttempts ??= codeMaxAttempts;
+          job.timeoutMinutes ??= codeTimeoutMinutes;
+          job.budgetUsd ??= codeBudgetUsd;
+          job.runs ??= [];
+          const deadline = job.startedAt + job.timeoutMinutes * 60_000;
+          for (let index = 0; index < job.maxAttempts; index++) {
+            const previous = job.runs[index - 1];
+            const run: CodeRun = job.runs[index] ?? { task: previous?.recovery?.action === "retry" ? previous.recovery.task : job.task };
+            job.runs[index] = run;
+            if (!run.result && !run.error) {
+              job.status = "running";
+              await saveCode(job);
+              await record(ctx, job, "builder", "dispatch", run.task, `${id}-dispatch-${index}`);
+              await publishCode(job);
+              const timeout = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+              const signal = AbortSignal.any([ctx.signal, timeout]);
+              try {
+                signal.throwIfAborted();
+                if (job.budgetUsd !== undefined && (job.spentUsd ?? 0) >= job.budgetUsd) {
+                  throw Object.assign(new Error("任务已达到配置的费用预算。"), { code: "budget", retryable: false });
+                }
+                run.result = await coding.run({ id, task: run.task, sessionId: job.sessionId }, {
+                  signal,
+                  timeoutMs: Math.max(1, deadline - Date.now()),
+                  budgetUsd: job.budgetUsd === undefined ? undefined : job.budgetUsd - (job.spentUsd ?? 0),
+                  onSession: async (sessionId) => {
+                    job!.sessionId = sessionId;
+                    await saveCode(job!);
+                    await record(ctx, job!, "system", "status", `Claude 会话已连接 ${sessionId}`);
+                  },
+                  onEvent: async (event) => {
+                    if (event.costUsd !== undefined && Number.isFinite(event.costUsd)) {
+                      job!.spentUsd = (job!.spentUsd ?? 0) + Math.max(0, event.costUsd - (job!.sessionCostUsd ?? 0));
+                      job!.sessionCostUsd = Math.max(job!.sessionCostUsd ?? 0, event.costUsd);
+                      await saveCode(job!);
+                    }
+                    const text = event.costUsd !== undefined && Number.isFinite(event.costUsd)
+                      ? `${event.text}\nClaude 会话累计费用 ${event.costUsd.toFixed(4)} USD`
+                      : event.text;
+                    await record(ctx, job!, "claude", event.kind, text);
+                  },
+                });
+                const failedTests = run.result.repositories.filter((repo) => repo.testStatus === "failed");
+                if (failedTests.length) run.error = {
+                  code: "tests", retryable: true, message: failedTests.map((repo) => `${repo.name}\n${repo.tests}`).join("\n"),
+                };
+                else if (run.result.repositories.every((repo) => !repo.diff)) run.error = {
+                  code: "no_changes", retryable: true, message: `子 Agent 返回了结果，但所有仓库都没有代码改动。请检查是否完成了原目标。\n${run.result.summary}`,
+                };
+              } catch (error) {
+                ctx.signal.throwIfAborted();
+                const failure = error as { code?: string; retryable?: boolean; message?: string };
+                run.error = timeout.aborted
+                  ? { code: "timeout", retryable: false, message: "任务已达到配置的时间预算。" }
+                  : { code: failure.code ?? "execution", retryable: failure.retryable ?? true, message: clean(failure.message ?? String(error)) };
+              }
               ctx.signal.throwIfAborted();
-              job = { ...running, status: "failed" };
+              await saveCode(job);
             }
-            ctx.signal.throwIfAborted();
+            if (!run.error) {
+              job = { ...job, status: "done", result: run.result! };
+              await saveCode(job);
+              await record(ctx, job, "builder", "result", run.result!.summary, `${id}-result`);
+              break;
+            }
+
+            await record(ctx, job, "system", "error", `${run.error.code}\n${run.error.message}`, `${id}-error-${index}`);
+            if (run.error.code === "session_missing" && !run.recovery) {
+              job.sessionId = undefined;
+              job.sessionCostUsd = 0;
+              await saveCode(job);
+              await record(ctx, job, "builder", "recovery", "原会话记录已丢失，保留现有代码工作区，重新连接会话继续任务。", `${id}-session-recovery-${index}`);
+            }
+            const budgetReached = index + 1 >= job.maxAttempts || Date.now() >= deadline ||
+              (job.budgetUsd !== undefined && (job.spentUsd ?? 0) >= job.budgetUsd);
+            const humanBlocker = ["auth", "billing", "budget", "timeout", "limit", "session_mismatch"].includes(run.error.code);
+            let decision: RecoveryDecision;
+            if (run.recovery && !run.recoveryContext) {
+              decision = run.recovery;
+            } else if (!run.recoveryContext && (humanBlocker || budgetReached)) {
+              decision = {
+                action: "human",
+                category: budgetReached || ["budget", "timeout", "limit"].includes(run.error.code) ? "cost" : "major",
+                reason: budgetReached
+                  ? `已执行 ${index + 1} 次，达到任务的重试、时间或费用预算。继续处理需要你决定是否增加投入。\n最后的问题\n${run.error.message}`
+                  : run.error.message,
+              };
+            } else {
+              if (!run.recoveryContext) {
+                run.recoveryContext = (await readTrace(id)).slice(-24);
+                await saveCode(job);
+              }
+              const recovered = await ctx.ops.chat.recover({ id, attempt: index });
+              decision = recovered.ok ? recovered.value : {
+                action: "retry", task: `继续原任务并保留已有修改。检查并修复这个错误后完成目标。\n${run.error.message}`,
+                reason: `主 Agent 诊断暂时不可用，继续原会话自行检查错误。\n${clean(recovered.reason)}`,
+              };
+              if (!run.recovery && Date.now() >= deadline) decision = {
+                action: "human", category: "cost",
+                reason: `已经达到任务的时间预算，诊断记录已保留。继续执行需要你决定是否增加时间投入。\n最后的问题\n${run.error.message}`,
+              };
+            }
+            run.recovery = decision;
             await saveCode(job);
+            await record(ctx, job, "builder", "recovery", decision.reason, `${id}-recovery-${index}`);
+            if (decision.action === "human") {
+              const result = job.runs.findLast((previous) => previous.result)?.result;
+              job = { ...job, status: "needs_input", humanReason: decision.reason, ...(result ? { result } : {}) };
+              await saveCode(job);
+              break;
+            }
           }
           await publishCode(job);
           return { path: job.path };
+        },
+      }),
+
+      recover: op({
+        input: z.object({ id: z.uuid(), attempt: z.number().int().nonnegative() }),
+        only: ["model_complete"],
+        impl: async (ctx, { id, attempt }): Promise<RecoveryDecision> => {
+          const job = await loadCode(id);
+          const run = job?.runs?.[attempt];
+          if (!job || !run?.error) throw new Error("找不到需要诊断的执行记录");
+          return recoverCode(ctx, run.task, clean(run.error.message), run.recoveryContext ?? [], (job.maxAttempts ?? codeMaxAttempts) - attempt - 1);
         },
       }),
     },

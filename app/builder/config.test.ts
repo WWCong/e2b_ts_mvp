@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readCodingConfig } from "./config";
+import { readCodePolicy, readCodingConfig } from "./config";
 
 const gateway = { ANTHROPIC_BASE_URL: "https://gateway.example/anthropic", ANTHROPIC_API_KEY: "example-key" };
 
@@ -30,4 +30,12 @@ test("支持多仓库别名和各自的测试命令", () => {
 test("旧版单仓库配置继续使用原测试命令", () => {
   const config = readCodingConfig({ ...gateway, BUILDER_CODE_REPO: "/project", BUILDER_CODE_TEST: "bun test" });
   expect(config?.repos).toEqual([{ name: "repo", path: "/project", test: "bun test" }]);
+});
+
+test("代码任务恢复遵守配置的执行次数、总时间和费用预算", () => {
+  expect(readCodePolicy({})).toEqual({ codeMaxAttempts: 3, codeTimeoutMinutes: 20 });
+  expect(readCodePolicy({
+    BUILDER_CODE_MAX_ATTEMPTS: "4", BUILDER_CODE_TIMEOUT_MINUTES: "30", BUILDER_CODE_BUDGET_USD: "2.5",
+  })).toEqual({ codeMaxAttempts: 4, codeTimeoutMinutes: 30, codeBudgetUsd: 2.5 });
+  expect(() => readCodePolicy({ BUILDER_CODE_MAX_ATTEMPTS: "0" })).toThrow(/预算配置/);
 });

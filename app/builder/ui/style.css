@@ -57,6 +57,14 @@ main > * { min-height: 0; overflow: auto; }
 .retry:disabled { color: var(--muted); cursor: default; }
 .reply-artifacts { display: flex; flex-wrap: wrap; gap: 4px 12px; list-style: none; margin: 4px 0 0; padding: 0; overflow-wrap: anywhere; }
 .reply-artifacts a { color: var(--accent); }
+.code-trace { margin-top: 6px; font-size: 12px; }
+.code-trace summary { cursor: pointer; color: var(--accent); padding: 3px 0; }
+.trace-events { list-style: none; margin: 8px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--line); }
+.trace-events li + li { margin-top: 10px; }
+.trace-meta { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.trace-meta > span, .trace-meta time { color: var(--muted); }
+.trace-events pre { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font: inherit; line-height: 1.5; }
+.trace-empty, .trace-error { margin: 6px 0; color: var(--muted); }
 #say { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
 .compose { position: relative; flex: 1; min-width: 0; }
 #say textarea { display: block; width: 100%; resize: none; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }

@@ -69,3 +69,9 @@ BUILDER_CODE_REPOS='{"frontend":"/path/to/frontend","backend":{"path":"/path/to/
 重启 Builder 后，在主聊天发「`@builder 在 backend 实现用户状态接口，并在 frontend 加上状态展示`」。同一个 Claude Code 会话可以跨仓库修改。每个仓库从自己的已提交 HEAD 独立检出。任务仍在原聊天里显示处理状态，完成后按仓库回报测试结果，并为有改动的仓库各给一个可在中栏打开的 diff。审阅后，可以在对应仓库中用 `git apply` 应用。
 
 单仓库仍可用 `BUILDER_CODE_REPO` 和 `BUILDER_CODE_TEST` 配置。项目测试通过 Linux 的 Bubblewrap 运行，需要主机支持用户命名空间。测试命令未配置或隔离环境不可用时，回复会显示测试跳过。任务状态和检出保存在 `BUILDER_HOME/state/`。
+
+每条代码任务回复都可以展开「执行记录」。记录按时间显示 Builder 派给 Claude Code 的完整任务、编码指令、Claude 的公开消息、工具调用及结果、具体错误、Builder 的诊断与纠正指令。运行中实时更新，刷新页面和服务重启后仍能查看。敏感认证信息会在写入记录前脱敏。
+
+子 Agent 遇到可恢复的错误或项目测试失败时，Builder 会检查执行记录，给同一会话发送具体纠正指令并继续处理。主聊天里询问任务进度时，Builder 可以读取该任务的最新记录。认证或权限缺失等重大阻碍会显示具体原因，需要重大方向决策或增加时间、费用投入时才请求人类处理。
+
+默认每个任务最多自动执行 3 次，总时间预算为 20 分钟。用 `BUILDER_CODE_MAX_ATTEMPTS`、`BUILDER_CODE_TIMEOUT_MINUTES` 调整，用 `BUILDER_CODE_BUDGET_USD` 设置可选的 Claude 费用上限。达到预算后保留已有执行记录和可用 diff，显示继续处理需要的决策。

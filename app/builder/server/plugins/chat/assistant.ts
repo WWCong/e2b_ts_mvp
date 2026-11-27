@@ -36,6 +36,11 @@ const codeTaskTool = {
   description: "把用户明确要求实施的仓库代码修改交给后台 Claude Code。先读取请求引用的当前目录产物，再整理任务。",
   inputSchema: z.toJSONSchema(codeTaskArgs),
 };
+const inspectTaskTool = {
+  name: "inspect_code_task",
+  description: "读取当前聊天里的代码任务状态和近期执行记录。用户询问进度、错误或已有成果时先查看。省略 id 时查看最近的任务。",
+  inputSchema: z.toJSONSchema(z.object({ id: z.uuid().optional() })),
+};
 
 export async function artifact(tree: Volume, directory: string, name: string, args: unknown) {
   const scope = tree.sub(directory || ".");
@@ -100,12 +105,14 @@ export async function answer(
     "询问或讨论时直接回复建议。只汇报实际完成的操作。用简短的纯文本回复，界面会自动附上已保存的产物链接。" +
     (codeRepositories
       ? "用户明确要求实施仓库代码修改时，使用 start_code_task。让编码执行器结合仓库里已有的接口、类型和组件约定补齐实现细节。" +
-        "需求目标明确时直接派发，目标不清楚时再询问。写聊天产物和回答代码问题仍按日常聊天处理。"
+        "主动推进需求，目标明确时直接派发。对实现细节自行采用可逆的合理选择。" +
+        "子 Agent 出错时继续诊断和修复。只有涉及显著时间或金钱成本、重大方向分歧或其他无法自行解决的重大问题时才呼叫人类。" +
+        "写聊天产物和回答代码问题仍按日常聊天处理。"
       : "");
   const repositories = codeRepositories?.join("、");
   const toolDescription = codeTaskTool.description +
     (repositories ? ` 绑定仓库：${repositories}。在任务说明中保留请求涉及的仓库别名。` : "");
-  const availableTools = codeRepositories ? [...tools, { ...codeTaskTool, description: toolDescription }] : tools;
+  const availableTools = codeRepositories ? [...tools, { ...codeTaskTool, description: toolDescription }, inspectTaskTool] : tools;
 
   for (let turn = 0; turn < 8; turn++) {
     ctx.signal.throwIfAborted();
@@ -121,11 +128,14 @@ export async function answer(
     messages.push(message);
     for (const call of calls) {
       const code = codeRepositories && call.name === codeTaskTool.name;
+      const inspect = codeRepositories && call.name === inspectTaskTool.name;
       const tool = code
         ? await ctx.ops.chat.delegate({ path, id: request.id, args: call.arguments })
-        : await ctx.ops.chat.artifact({ directory, name: call.name, args: call.arguments });
+        : inspect
+          ? await ctx.ops.chat.inspect({ path, args: call.arguments })
+          : await ctx.ops.chat.artifact({ directory, name: call.name, args: call.arguments });
       if (tool.ok && code) return null; // 群聊已经有一条会随任务更新的回复。
-      if (tool.ok && "path" in tool.value && tool.value.path) artifacts.add(tool.value.path);
+      if (tool.ok && "path" in tool.value && typeof tool.value.path === "string" && tool.value.path) artifacts.add(tool.value.path);
       messages.push({
         role: "toolResult",
         toolCallId: call.id,

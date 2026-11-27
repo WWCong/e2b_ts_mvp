@@ -59,3 +59,18 @@ function readCodeRepositories(env: NodeJS.ProcessEnv) {
   if (uniqueNames.size !== repos.length) throw new Error("BUILDER_CODE_REPOS 里的仓库别名不能重复");
   return repos;
 }
+
+export function readCodePolicy(env: NodeJS.ProcessEnv) {
+  const schema = z.object({
+    codeMaxAttempts: z.coerce.number().int().min(1).max(10).default(3),
+    codeTimeoutMinutes: z.coerce.number().positive().max(180).default(20),
+    codeBudgetUsd: z.coerce.number().positive().optional(),
+  });
+  const parsed = schema.safeParse({
+    codeMaxAttempts: env.BUILDER_CODE_MAX_ATTEMPTS?.trim() || undefined,
+    codeTimeoutMinutes: env.BUILDER_CODE_TIMEOUT_MINUTES?.trim() || undefined,
+    codeBudgetUsd: env.BUILDER_CODE_BUDGET_USD?.trim() || undefined,
+  });
+  if (!parsed.success) throw new Error("请检查代码任务的最大执行次数、时间预算和费用预算配置");
+  return parsed.data;
+}

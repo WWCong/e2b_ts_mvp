@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { host } from "stdlib";
 import { piLlm } from "stdlib/infra/llm";
 import { localDir } from "stdlib/infra/volume";
-import { home, hostname, model, port, readCodingConfig, userHeader } from "../config";
+import { home, hostname, model, port, readCodePolicy, readCodingConfig, userHeader } from "../config";
 import { createCodingExecutor } from "./coding";
 
 const plugin = (name: string) => join(import.meta.dir, "plugins", name);
@@ -23,6 +23,7 @@ const state = join(home, "state");
 const codingConfig = readCodingConfig(process.env);
 const coding = codingConfig ? createCodingExecutor({ ...codingConfig, root: join(state, "code") }) : undefined;
 const codeRepositories = codingConfig?.repos.map((repo) => repo.name);
+const codePolicy = codingConfig ? readCodePolicy(process.env) : {};
 
 await host({
   infra: {
@@ -30,7 +31,7 @@ await host({
     workspace: localDir(tree),
     state: localDir(state),
   },
-  plugins: [join(import.meta.dir, "../../mvp/server/plugins/model"), plugin("tree"), [plugin("chat"), { coding, codeRepositories }]],
+  plugins: [join(import.meta.dir, "../../mvp/server/plugins/model"), plugin("tree"), [plugin("chat"), { coding, codeRepositories, ...codePolicy }]],
   serve: {
     http: {
       port,
@@ -45,7 +46,7 @@ await host({
         "/vendor/marked/": join(import.meta.dir, "..", "..", "..", "node_modules", "marked", "lib"),
         "/vendor/dompurify/": join(import.meta.dir, "..", "..", "..", "node_modules", "dompurify", "dist"),
       },
-      expose: ["tree_list", "tree_create", "chat_read", "chat_post", "chat_retry"],
+      expose: ["tree_list", "tree_create", "chat_read", "chat_post", "chat_retry", "chat_trace"],
     },
   },
 });
