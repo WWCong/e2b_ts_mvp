@@ -43,14 +43,17 @@ describe("piLlm", () => {
     expect(toSeeing).toEqual([[{ type: "text", text: "看图" }, image, image], [image]]);
   });
 
-  test("用调用者的令牌：换了地址（如业务网关），按 OpenAI 协议发出，令牌放在 authorization 头里；没有调用者就不调", async () => {
-    const seen: { path: string; authorization: string | null }[] = [];
+  test("DeepSeek 网关转发调用者令牌，按配置开启思考并接收可见思考文本", async () => {
+    const seen: { path: string; authorization: string | null; thinking?: string }[] = [];
     const chunk = (body: object) => `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 0, model: "deepseek-flash", ...body })}\n\n`;
     const gateway = Bun.serve({
       port: 0,
-      fetch: (req) => {
-        seen.push({ path: new URL(req.url).pathname, authorization: req.headers.get("authorization") });
+      fetch: async (req) => {
+        const request = await req.json() as { thinking?: { type: string } };
+        const thinking = request.thinking?.type;
+        seen.push({ path: new URL(req.url).pathname, authorization: req.headers.get("authorization"), thinking });
         const stream = [
+          ...(thinking === "enabled" ? [chunk({ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "先核对请求。" }, finish_reason: null }] })] : []),
           chunk({ choices: [{ index: 0, delta: { role: "assistant", content: "你好" }, finish_reason: null }] }),
           chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }),
           "data: [DONE]\n\n",
@@ -61,12 +64,18 @@ describe("piLlm", () => {
     try {
       const store = callers();
       const caller = store.put("jwt-of-alice");
-      const llm = piLlm({ model: "deepseek/deepseek-flash", baseUrl: `http://127.0.0.1:${gateway.port}`, callers: store });
+      const options = { model: "deepseek/deepseek-flash", baseUrl: `http://127.0.0.1:${gateway.port}`, callers: store };
+      const llm = piLlm(options);
       const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
 
       const reply = await llm.complete(context, { caller });
       expect(reply.content).toEqual([{ type: "text", text: "你好" }]);
-      expect(seen).toEqual([{ path: "/chat/completions", authorization: "Bearer jwt-of-alice" }]);
+      const withReasoning = await piLlm({ ...options, reasoning: "low" }).complete(context, { caller });
+      expect(withReasoning.content).toMatchObject([{ type: "thinking", thinking: "先核对请求。" }, { type: "text", text: "你好" }]);
+      expect(seen).toEqual([
+        { path: "/chat/completions", authorization: "Bearer jwt-of-alice", thinking: "disabled" },
+        { path: "/chat/completions", authorization: "Bearer jwt-of-alice", thinking: "enabled" },
+      ]);
       await expect(llm.complete(context)).rejects.toThrow("no caller to call the model for");
     } finally {
       gateway.stop(true);

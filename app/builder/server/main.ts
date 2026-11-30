@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { host } from "stdlib";
 import { piLlm } from "stdlib/infra/llm";
 import { localDir } from "stdlib/infra/volume";
-import { home, hostname, model, port, readCodePolicy, readCodingConfig, userHeader } from "../config";
+import { home, hostname, model, port, readCodePolicy, readCodingConfig, reasoning, userHeader } from "../config";
 import { createCodingExecutor } from "./coding";
 
 const plugin = (name: string) => join(import.meta.dir, "plugins", name);
@@ -27,7 +27,7 @@ const codePolicy = codingConfig ? readCodePolicy(process.env) : {};
 
 await host({
   infra: {
-    llm: piLlm({ model }),
+    llm: piLlm({ model, reasoning }),
     workspace: localDir(tree),
     state: localDir(state),
   },
@@ -39,6 +39,10 @@ await host({
       callerHeader: userHeader,
       // 会话对所有人公开
       visibility: "all",
+      // 模型响应与恢复快照含供应商内部字段。网页从 chat_trace 读取公开的执行记录。
+      eventFilter: (event) => event.type !== "tree.recovered" &&
+        !("operation" in event && event.operation.startsWith("model_")) &&
+        !("target" in event && event.target.startsWith("model_")),
       files: {
         "/": join(import.meta.dir, "..", "ui"),
         "/tree/": tree,

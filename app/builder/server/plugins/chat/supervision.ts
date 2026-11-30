@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Ctx } from "stdlib";
+import { assistantEvents, toolEvent, type AgentEvent } from "./agent-events";
 
 const retryArgs = z.object({
   task: z.string().trim().min(1).max(20_000),
@@ -29,6 +30,7 @@ export type RecoveryDecision =
 
 export async function recoverCode(
   ctx: Ctx, task: string, failure: string, events: { actor: string; kind: string; text: string }[], remaining: number,
+  observe: (event: AgentEvent) => Promise<void>,
 ): Promise<RecoveryDecision> {
   const result = await ctx.ops.model.complete({
     systemPrompt:
@@ -45,10 +47,31 @@ export async function recoverCode(
     }],
     tools,
   });
-  if (!result.ok) throw new Error(result.reason);
+  if (!result.ok) {
+    await observe({ kind: "error", text: result.reason });
+    throw new Error(result.reason);
+  }
+  for (const event of assistantEvents(result.value.message)) await observe(event);
   const call = result.value.calls[0];
-  if (call?.name === "request_human") return { action: "human", ...humanArgs.parse(call.arguments) };
-  if (call?.name === "retry_code_task") return { action: "retry", ...retryArgs.parse(call.arguments) };
+  if (call) {
+    await observe(toolEvent(call.name, call.arguments));
+    try {
+      if (call.name === "request_human") {
+        const args = humanArgs.parse(call.arguments);
+        await observe({ kind: "tool_result", text: `${call.name}\n已提出人工处理请求。` });
+        return { action: "human", ...args };
+      }
+      if (call.name === "retry_code_task") {
+        const args = retryArgs.parse(call.arguments);
+        await observe({ kind: "tool_result", text: `${call.name}\n已生成纠正指令。` });
+        return { action: "retry", ...args };
+      }
+      await observe({ kind: "tool_result", text: `${call.name}\n工具不可用。` });
+    } catch (error) {
+      await observe({ kind: "tool_result", text: `${call.name}\n无法应用这个调用。` });
+      throw error;
+    }
+  }
   // 主模型没有返回可执行工具时，把其公开诊断带入原会话继续处理。
   const diagnosis = result.value.answer?.trim();
   return {

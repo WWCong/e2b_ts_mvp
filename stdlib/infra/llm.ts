@@ -4,7 +4,7 @@
  * 也可以是调用者的：插件把 Run 的调用者（ctx.caller）交过来，这一层取出调用者的令牌带上（callers.ts）。
  */
 
-import { createModels, type AssistantMessage, type Context, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
+import { createModels, type AssistantMessage, type Context, type ImageContent, type TextContent, type ThinkingLevel } from "@earendil-works/pi-ai";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { deepseekProvider } from "@earendil-works/pi-ai/providers/deepseek";
 import type { Callers } from "./callers";
@@ -32,7 +32,9 @@ type Provider = Parameters<ReturnType<typeof createModels>["setProvider"]>[0];
  * baseUrl：换掉模型的地址（如经业务网关）；callers：用调用者的令牌当 key（等不到新令牌时一直等，Run 被杀才停），
  * 不再读环境变量
  */
-export function piLlm(options: { model: string; providers?: Provider[]; baseUrl?: string; callers?: Callers }): Llm {
+export function piLlm(options: {
+  model: string; providers?: Provider[]; baseUrl?: string; callers?: Callers; reasoning?: ThinkingLevel;
+}): Llm {
   const models = createModels();
   for (const provider of options.providers ?? [deepseekProvider(), anthropicProvider()]) models.setProvider(provider);
   const slash = options.model.indexOf("/");
@@ -40,13 +42,15 @@ export function piLlm(options: { model: string; providers?: Provider[]; baseUrl?
   if (!model) throw new Error(`unknown model: ${options.model}`);
   const target = options.baseUrl ? { ...model, baseUrl: options.baseUrl } : model;
   const vision = model.input.includes("image");
-  const { callers } = options;
+  const { callers, reasoning } = options;
   return {
     name: options.model,
     complete: async (context, { signal, caller } = {}) => {
       if (callers && caller === undefined) throw new Error("no caller to call the model for: the run was not started by a request carrying a token");
       const apiKey = callers && (await callers.get(caller!, signal));
-      return models.complete(target, vision ? context : withoutImages(context), { signal, apiKey });
+      const input = vision ? context : withoutImages(context);
+      if (reasoning && target.reasoning) return models.completeSimple(target, input, { signal, apiKey, reasoning });
+      return models.complete(target, input, { signal, apiKey });
     },
   };
 }

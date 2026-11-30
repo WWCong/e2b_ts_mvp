@@ -244,9 +244,9 @@ function traceFor(path, id) {
   return traces.get(key);
 }
 
-const actorLabels = { builder: "Builder", claude: "Claude Code", system: "系统" };
+const actorLabels = { builder: "主 Agent · Builder", claude: "子 Agent · Claude Code", system: "系统" };
 const eventLabels = {
-  dispatch: "派单", message: "消息", tool: "工具调用", tool_result: "工具结果",
+  dispatch: "派单", thinking: "思考", message: "消息", tool: "工具调用", tool_result: "工具结果",
   error: "错误", recovery: "恢复处理", status: "状态", result: "结果", report: "同步主聊天",
 };
 const taskStatuses = { running: "执行中", done: "已完成", failed: "执行失败", needs_input: "等待确认" };
@@ -512,7 +512,7 @@ function listen() {
   events.onmessage = async (ev) => {
     try {
       const event = JSON.parse(ev.data);
-      if (event.type === "run.logged" && (event.operation === "chat_code" || event.operation === "chat_delegate")) {
+      if (event.type === "run.logged" && ["chat_code", "chat_delegate", "chat_recover"].includes(event.operation)) {
         const progress = JSON.parse(event.text);
         if (progress.type === "code.progress") queueProgress(progress);
         return;

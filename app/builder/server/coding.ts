@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify, stripVTControlCharacters } from "node:util";
 
 export type CodingRequest = { id: string; task: string; sessionId?: string };
-export type CodingEvent = { kind: "status" | "message" | "tool" | "tool_result" | "error" | "result"; text: string; costUsd?: number };
+export type CodingEvent = { kind: "status" | "thinking" | "message" | "tool" | "tool_result" | "error" | "result"; text: string; costUsd?: number };
 type TestStatus = "passed" | "failed" | "skipped";
 export type CodingResult = { summary: string; repositories: { name: string; diff: string; tests: string; testStatus?: TestStatus }[] };
 type CodingOptions = {
@@ -348,7 +348,7 @@ async function runClaude(
     if (stderrReported) return;
     stderrReported = true;
     const { stderr } = logs.finish();
-    if (stderr) await report("status", "Claude Code 日志\n" + stderr);
+    if (stderr) await report("status", limit("Claude Code 日志\n" + stderr, eventLimit));
   };
   let sdkError: string | undefined;
   let apiStatus: number | undefined;
@@ -360,6 +360,7 @@ async function runClaude(
     return [...new Set([...diagnostics, stderr].filter(Boolean))].join("\n");
   };
   const tools = new Map<string, string>();
+  const reportedToolProgress = new Set<string>();
 
   const controller = new AbortController();
   const abort = () => controller.abort(signal.reason);
@@ -421,8 +422,20 @@ async function runClaude(
           sdkError = message.error;
           const status = apiStatus ? "HTTP " + apiStatus : "连接错误";
           await report("status", "Claude Code 网关请求出现" + status + "，SDK 将再次请求。");
-        } else if (message.type === "system" && message.subtype === "status" && message.status === "compacting") {
-          await report("status", "Claude Code 正在压缩会话上下文。");
+        } else if (message.type === "system" && message.subtype === "status") {
+          if (message.status === "compacting") await report("status", "Claude Code 正在压缩会话上下文。");
+          if (message.compact_result === "failed") {
+            await report("status", "Claude Code 未能压缩会话上下文。" + (message.compact_error ? "\n" + message.compact_error : ""));
+          }
+        } else if (message.type === "system" && message.subtype === "compact_boundary") {
+          await report("status", "Claude Code 已压缩会话上下文。");
+        } else if (message.type === "system" && message.subtype === "informational" && message.content.trim()) {
+          await report("status", message.content);
+        } else if (message.type === "tool_progress" && !message.heartbeat && !reportedToolProgress.has(message.tool_use_id)) {
+          reportedToolProgress.add(message.tool_use_id);
+          await report("status", message.tool_name + " 仍在执行。");
+        } else if (message.type === "tool_use_summary" && message.summary.trim()) {
+          await report("status", "Claude Code 工具执行摘要\n" + message.summary);
         } else if (message.type === "assistant") {
           if (message.error) {
             sdkError = message.error;
@@ -432,6 +445,8 @@ async function runClaude(
             if (block.type === "text" && block.text.trim()) {
               if (message.error) assistantErrors.push(block.text);
               else await report("message", block.text);
+            } else if (block.type === "thinking" && block.thinking.trim()) {
+              await report("thinking", block.thinking);
             } else if (block.type === "tool_use") {
               tools.set(block.id, block.name);
               await report("tool", block.name + "\n" + formatToolInput(block.input));
@@ -545,7 +560,7 @@ export function createCodingExecutor(config: CodingConfig): CodingExecutor {
       const report: Report = async (kind, text, costUsd) => {
         if (!options.onEvent) return;
         try {
-          await options.onEvent({ kind, text: limit(clean(text), eventLimit), costUsd });
+          await options.onEvent({ kind, text: clean(text), costUsd });
         } catch {
           throw new CodingFailure("trace_storage", true, "无法保存 Claude Code 的执行记录。");
         }

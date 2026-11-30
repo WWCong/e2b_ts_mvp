@@ -12,6 +12,7 @@ export const hostname = env.BUILDER_HOST || "127.0.0.1";
 /** 网关把调用者的身份放在哪个请求头里（网关怎么带还没定）；本机开发时网页自己带上填的名字 */
 export const userHeader = env.BUILDER_USER_HEADER || "x-builder-user";
 export const model = env.BUILDER_MODEL || env.MODEL || "deepseek/deepseek-flash";
+export const reasoning = z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional().parse(env.BUILDER_REASONING?.trim() || undefined);
 
 const repoName = z.string().regex(/^[\p{L}\p{N}_-]{1,64}$/u);
 const nonEmpty = z.string().trim().min(1);

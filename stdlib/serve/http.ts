@@ -44,6 +44,8 @@ export type HttpConfig = {
   callerHeader?: string;
   visibility?: "caller" | "all";
   files?: Record<string, string>;
+  /** 对外事件流的筛选；缺省发送调用者可见的全部事件。 */
+  eventFilter?: (event: HarnessEvent) => boolean;
 };
 
 /** 服务接口自己的路由的第一段：其余的 GET 才交给静态文件 */
@@ -88,7 +90,10 @@ export async function httpService(config: HttpConfig): Promise<Service> {
       };
       const all = config.visibility === "all";
       // 只推给这棵树的调用者（看得到所有的树时推给所有人）
-      ctx.subscribe((event: HarnessEvent) => send(encoder.encode(`data: ${JSON.stringify(event)}\n\n`), (caller) => all || caller === event.caller));
+      ctx.subscribe((event: HarnessEvent) => {
+        if (config.eventFilter && !config.eventFilter(event)) return;
+        send(encoder.encode(`data: ${JSON.stringify(event)}\n\n`), (caller) => all || caller === event.caller);
+      });
       // 事件流可能很久没有事件，Bun 会当它空闲断开（缺省 10 秒，Unix socket 上也是）：隔几秒发一行注释
       heartbeat = setInterval(() => send(encoder.encode(": \n\n"), () => true), 5_000);
       const callerOf = (req: Request) => {

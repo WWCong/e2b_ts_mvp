@@ -8,7 +8,7 @@ import { callers } from "../infra/callers";
 import { Kernel } from "../kernel/kernel";
 import type { ParkInfo } from "../kernel/outside";
 import { op } from "../kernel/plugin";
-import { httpService } from "./http";
+import { httpService, type HttpConfig } from "./http";
 import type { Service } from "./service";
 
 const services: Service[] = [];
@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 /** demo_ask 问一句（park）；demo_echo 回显；demo_fail 失败——这三个对外。demo_hidden 声明了 api 但没列进 expose；demo_secret 没声明 api */
-async function setup(socket?: string) {
+async function setup(socket?: string, eventFilter?: HttpConfig["eventFilter"]) {
   socket ??= join(await mkdtemp(join(tmpdir(), "http-")), "h.sock");
   const kernel = new Kernel();
   kernel.use("demo", {
@@ -44,7 +44,7 @@ async function setup(socket?: string) {
       secret: op({ input: z.object({}), impl: async () => "secret" }),
     },
   });
-  const service = await httpService({ socket, expose: ["demo_ask", "demo_echo", "demo_fail"] });
+  const service = await httpService({ socket, expose: ["demo_ask", "demo_echo", "demo_fail"], eventFilter });
   services.push(service);
   await kernel.boot();
   service.listen({ outside: (origin) => kernel.outside(origin), subscribe: (fn) => kernel.events.subscribe(fn) });
@@ -69,6 +69,29 @@ async function setup(socket?: string) {
 }
 
 describe("HTTP 服务接口", () => {
+  test.each([false, true])("SSE 可筛选内部事件，缺省保持原事件流（启用筛选 %s）", async (filtered) => {
+    const eventFilter: HttpConfig["eventFilter"] = (event) => event.type !== "tree.recovered" &&
+      !("operation" in event && event.operation.startsWith("model_")) &&
+      !("target" in event && event.target.startsWith("model_"));
+    const { kernel, request } = await setup(undefined, filtered ? eventFilter : undefined);
+    const reader = (await request("GET", "/events")).body!.getReader();
+    const decoder = new TextDecoder();
+    let text = decoder.decode((await reader.read()).value);
+    kernel.events.emit({ type: "run.exited", runId: "model", operation: "model_complete", result: { ok: true, value: { signature: "opaque-model-signature" } } });
+    kernel.events.emit({ type: "run.spawned", runId: "root", step: 0, target: "model_complete", input: { hidden: "opaque-model-input" }, child: "model" });
+    kernel.events.emit({ type: "tree.recovered", runId: "root", operation: "demo_echo", replayed: [], inflight: ["opaque-recovery-data"], artifactChanged: false });
+    kernel.events.emit({ type: "run.logged", runId: "code", operation: "chat_code", level: "info", text: "visible-task-progress" });
+    kernel.events.emit({ type: "run.exited", runId: "end", operation: "demo_echo", result: { ok: true, value: "events-finished" } });
+    while (!text.includes("events-finished")) text += decoder.decode((await reader.read()).value);
+    await reader.cancel();
+
+    expect(text).toContain("visible-task-progress");
+    expect(text).toContain("events-finished");
+    for (const privateValue of ["opaque-model-signature", "opaque-model-input", "opaque-recovery-data"]) {
+      expect(text.includes(privateValue)).toBe(!filtered);
+    }
+  });
+
   test("GET /operations：只列 expose 里的，带说明、入参与出参的 JSON Schema", async () => {
     const { get } = await setup();
     const operations = (await get("/operations")) as { name: string; usage?: string; input: unknown }[];

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +35,16 @@ type TraceEvent = {
   kind: string;
   text: string;
 };
+function expectTraceSequence(events: TraceEvent[], steps: [TraceEvent["actor"], string, ...string[]][]) {
+  let start = 0;
+  for (const [actor, kind, ...text] of steps) {
+    const index = events.findIndex((event, i) =>
+      i >= start && event.actor === actor && event.kind === kind && text.every((part) => event.text.includes(part)),
+    );
+    if (index < 0) throw new Error(`缺少顺序执行记录 ${actor}/${kind} ${text.join(" ")}`);
+    start = index + 1;
+  }
+}
 type CodeStatus = "running" | "done" | "needs_input";
 const card = (id: string, codeStatus: CodeStatus) => ({
   id: `code-${id}`, role: "builder", codeMessage: "card", codeTaskId: id, codeStatus,
@@ -109,6 +119,11 @@ test("后台任务先发卡片，完成后在后续聊天之后另发多仓库�
   const root = await mkdtemp(join(tmpdir(), "builder-code-"));
   const releaseCode = Promise.withResolvers<void>();
   const requests: CodingRequest[] = [];
+  const planningThought = "我先读取登录验收条件，再委派编码。";
+  const thinkingSignature = "opaque-planning-signature-fixture";
+  const redactedThought = "opaque-redacted-thought-fixture";
+  const artifact = "login-notes.md";
+  const artifactText = "提交登录表单后，按钮必须显示加载状态。";
   const app = await boot(
     root,
     async ({ messages, tools, systemPrompt }) => {
@@ -116,13 +131,17 @@ test("后台任务先发卡片，完成后在后续聊天之后另发多仓库�
       if (typeof content === "string" && content.includes("先回答聊天问题")) {
         return fauxAssistantMessage([fauxText("可以继续讨论。")]);
       }
-      if (messages.length > 1) return fauxAssistantMessage([fauxText("已委派。")]);
+      if (messages.length > 1) return delegate("code-1", "code-2");
       const codeTool = tools?.find((tool) => tool.name === "start_code_task");
       expect(codeTool).toBeDefined();
       for (const { name } of finished.repositories) {
         expect(`${systemPrompt}\n${codeTool?.description}`).toContain(name);
       }
-      return delegate("code-1", "code-2");
+      return fauxAssistantMessage([
+        { ...fauxThinking(planningThought), thinkingSignature },
+        { ...fauxThinking(redactedThought), redacted: true },
+        fauxToolCall("read_artifact", { name: artifact }, { id: "read-notes" }),
+      ], { stopReason: "toolUse" });
     },
     {
       async run(request) {
@@ -134,13 +153,25 @@ test("后台任务先发卡片，完成后在后续聊天之后另发多仓库�
     { codeRepositories: finished.repositories.map((repo) => repo.name) },
   );
   try {
+    await app.workspace.write(`feat_x/${artifact}`, artifactText);
     const original = await app.post(`@builder ${task}`);
     expect(await app.waitForExit("chat_answer")).toMatchObject({ result: { ok: true, value: { path } } });
     expect(await app.read()).toMatchObject({
       ok: true,
       value: [{ id: original.id }, card(original.id, "running")],
     });
-    expect((await app.trace(original.id)).task).toMatchObject({ id: original.id, title: expect.any(String), status: "running" });
+    const runningTrace = await app.trace(original.id);
+    expect(runningTrace.task).toMatchObject({ id: original.id, title: expect.any(String), status: "running" });
+    expectTraceSequence(runningTrace.events, [
+      ["builder", "thinking", planningThought],
+      ["builder", "tool", "read_artifact", artifact],
+      ["builder", "tool_result", "read_artifact", artifactText],
+      ["builder", "tool", "start_code_task", task],
+      ["builder", "tool_result", "start_code_task", "代码任务已开始"],
+    ]);
+    const serializedTrace = JSON.stringify(runningTrace.events);
+    expect(serializedTrace).not.toContain(thinkingSignature);
+    expect(serializedTrace).not.toContain(redactedThought);
 
     const ordinary = await app.post("我补一段文案", "小林");
     const followUp = await app.post("@builder 先回答聊天问题", "小林");
@@ -271,16 +302,18 @@ test("子 Agent 的过程边运行边可见，Builder 根据项目测试失败�
   const allowFailure = Promise.withResolvers<void>();
   const requests: CodingRequest[] = [];
   const failure = "旧的测试夹具没有等待加载状态。";
+  const childThinking = "先查看登录测试，定位等待加载状态的时机。";
   const observedTool = "读取 frontend/login.test.ts";
   const observedResult = "已读取现有登录测试。";
   const correctiveTask = "在当前会话里更新登录测试夹具，等待按钮加载状态再断言。";
   const diagnosis = "失败记录表明测试夹具断言早于状态更新。";
+  const supervisorThinking = "子 Agent 已修改登录流程，下一次只需修正测试夹具。";
   const recoveryInputs: string[] = [];
   const app = await boot(root, async ({ messages, tools }) => {
     if (tools?.some((tool) => tool.name === "retry_code_task")) {
       recoveryInputs.push(JSON.stringify(messages));
       return fauxAssistantMessage(
-        [fauxToolCall("retry_code_task", { task: correctiveTask, reason: diagnosis })],
+        [fauxThinking(supervisorThinking), fauxToolCall("retry_code_task", { task: correctiveTask, reason: diagnosis })],
         { stopReason: "toolUse" },
       );
     }
@@ -294,12 +327,15 @@ test("子 Agent 的过程边运行边可见，Builder 根据项目测试失败�
       requests.push(request);
       if (requests.length === 1) {
         await onSession("recoverable-session");
+        await onEvent?.({ kind: "thinking", text: childThinking });
         await onEvent?.({ kind: "tool", text: observedTool });
         await onEvent?.({ kind: "tool_result", text: observedResult });
         running.resolve();
         await allowFailure.promise;
         return { summary: finished.summary, repositories: [{ ...frontend, tests: failure, testStatus: "failed" }] };
       }
+      await onEvent?.({ kind: "tool", text: "编辑 frontend/login.test.ts，等待加载状态。" });
+      await onEvent?.({ kind: "tool_result", text: "已更新测试夹具。" });
       await onEvent?.({ kind: "result", text: "测试夹具已调整，登录测试通过。" });
       return { summary: finished.summary, repositories: [{ ...frontend, testStatus: "passed" }] };
     },
@@ -309,10 +345,10 @@ test("子 Agent 的过程边运行边可见，Builder 根据项目测试失败�
     await app.waitForExit("chat_answer");
     await running.promise;
     const live = (await app.trace(original.id)).events;
-    const liveTools = live.filter((event) => event.actor === "claude" && (event.kind === "tool" || event.kind === "tool_result"));
-    expect(liveTools.map(({ kind, text }) => ({ kind, text }))).toEqual([
-      { kind: "tool", text: observedTool },
-      { kind: "tool_result", text: observedResult },
+    expectTraceSequence(live, [
+      ["claude", "thinking", childThinking],
+      ["claude", "tool", observedTool],
+      ["claude", "tool_result", observedResult],
     ]);
     expect(live.find((event) => event.kind === "dispatch")).toMatchObject({
       id: expect.any(String), at: expect.any(Number), actor: "builder", text: requests[0]?.task,
@@ -346,6 +382,15 @@ test("子 Agent 的过程边运行边可见，Builder 根据项目测试失败�
     expect(recoveryInputs[0]).toContain(frontend.name);
     expect(recoveryInputs[0]).toContain(failure);
     const completed = (await app.trace(original.id)).events;
+    expectTraceSequence(completed, [
+      ["system", "error", failure],
+      ["builder", "thinking", supervisorThinking],
+      ["builder", "tool", "retry_code_task", correctiveTask, diagnosis],
+      ["builder", "tool_result", "retry_code_task", "已生成纠正指令"],
+      ["builder", "dispatch", correctiveTask],
+      ["claude", "tool", "编辑 frontend/login.test.ts"],
+      ["claude", "tool_result", "已更新测试夹具。"],
+    ]);
     const dispatches = completed.filter((event) => event.actor === "builder" && event.kind === "dispatch");
     expect(dispatches.map((event) => event.text)).toEqual(requests.map((request) => request.task));
     expect(completed.some((event) => event.kind === "error" && event.text.includes(failure))).toBe(true);

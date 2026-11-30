@@ -115,13 +115,16 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
     if (!store || !(await store.stat(traceFile(id)))) return [];
     return JSON.parse(new TextDecoder().decode(await store.read(traceFile(id)))) as TraceEvent[];
   };
-  async function record(ctx: Ctx, job: CodeTask, actor: TraceEvent["actor"], kind: string, text: string, key?: string) {
+  async function record(
+    ctx: Ctx, job: Pick<CodeTask, "id" | "path">, actor: TraceEvent["actor"], kind: string, text: string,
+    key?: string, at = Date.now(),
+  ) {
     await traceQueue(job.id, async () => {
       const events = await readTrace(job.id);
       if (key && events.some((event) => event.id === key)) return;
       const safe = clean(text);
       const visible = kind === "dispatch" || safe.length <= 32_000 ? safe : safe.slice(0, 32_000) + "\n[输出已截断]";
-      events.push({ id: key ?? crypto.randomUUID(), at: Date.now(), actor, kind, text: visible });
+      events.push({ id: key ?? crypto.randomUUID(), at, actor, kind, text: visible });
       await store!.write(traceFile(job.id), JSON.stringify(events));
     });
     ctx.log("info", JSON.stringify({ type: "code.progress", path: job.path, id: job.id }));
@@ -306,7 +309,15 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
           const artifacts = new Set(request.artifacts);
           let text: string | null | undefined;
           try {
-            text = await answer(ctx, path, structureOf(path), history.slice(0, index + 1), artifacts, coding ? codeRepositories : undefined);
+            text = await answer(
+              ctx, path, structureOf(path), history.slice(0, index + 1), artifacts, coding ? codeRepositories : undefined,
+              async (events) => {
+                if (await loadCode(id)) return;
+                for (const [index, event] of events.entries()) {
+                  await record(ctx, { id, path }, "builder", event.kind, event.text, `${id}-plan-${index}`, event.at);
+                }
+              },
+            );
           } catch {
             ctx.signal.throwIfAborted();
           }
@@ -372,6 +383,8 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
             await publishCode(ctx, job);
           }
           const spawned = await ctx.spawn("chat_code", { id });
+          const text = spawned.ok ? "代码任务已开始" : "代码任务启动失败";
+          await record(ctx, job, "builder", "tool_result", `start_code_task\n${text}`, `${id}-delegate-result`);
           if (!spawned.ok) {
             ctx.signal.throwIfAborted();
             job = { ...job, status: "failed" };
@@ -379,7 +392,7 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
             await record(ctx, job, "system", "error", spawned.reason, `${id}-dispatch-error`);
             await publishCode(ctx, job);
           }
-          return { path, text: spawned.ok ? "代码任务已开始" : "代码任务启动失败" };
+          return { path, text };
         },
       }),
 
@@ -519,7 +532,11 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
           const job = await loadCode(id);
           const run = job?.runs?.[attempt];
           if (!job || !run?.error) throw new Error("找不到需要诊断的执行记录");
-          return recoverCode(ctx, run.task, clean(run.error.message), run.recoveryContext ?? [], (job.maxAttempts ?? codeMaxAttempts) - attempt - 1);
+          let index = 0;
+          return recoverCode(
+            ctx, run.task, clean(run.error.message), run.recoveryContext ?? [], (job.maxAttempts ?? codeMaxAttempts) - attempt - 1,
+            (event) => record(ctx, job, "builder", event.kind, event.text, `${id}-diagnose-${attempt}-${index++}`, event.at),
+          );
         },
       }),
     },

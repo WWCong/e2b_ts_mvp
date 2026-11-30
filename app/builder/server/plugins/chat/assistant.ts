@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Ctx, Volume } from "stdlib";
 import { structureName } from "../tree";
 import type { Message } from ".";
+import { assistantEvents, toolEvent, type AgentEvent } from "./agent-events";
 
 const artifactName = z.string().min(1).max(255).refine(
   (name) => !/^[.]|[\/\\\p{Cc}]/u.test(name) && !name.toLowerCase().endsWith(".chat"),
@@ -83,6 +84,7 @@ export async function artifact(tree: Volume, directory: string, name: string, ar
 
 export async function answer(
   ctx: Ctx, path: string, directory: string, history: Message[], artifacts: Set<string>, codeRepositories: string[] | undefined,
+  beforeDelegate: (events: AgentEvent[]) => Promise<void>,
 ): Promise<string | null> {
   const request = history.at(-1)!;
   const prior: string[] = [];
@@ -113,12 +115,14 @@ export async function answer(
   const toolDescription = codeTaskTool.description +
     (repositories ? ` 绑定仓库：${repositories}。在任务说明中保留请求涉及的仓库别名。` : "");
   const availableTools = codeRepositories ? [...tools, { ...codeTaskTool, description: toolDescription }, inspectTaskTool] : tools;
+  const events: AgentEvent[] = [];
 
   for (let turn = 0; turn < 8; turn++) {
     ctx.signal.throwIfAborted();
     const result = await ctx.ops.model.complete({ systemPrompt, messages, tools: turn === 7 ? [] : availableTools });
     if (!result.ok) throw new Error(result.reason);
     const { message, calls, answer: text } = result.value;
+    if (codeRepositories) events.push(...assistantEvents(message));
     if (text !== null) {
       if (!text.trim()) throw new Error("模型回复为空");
       return text.trim();
@@ -129,18 +133,22 @@ export async function answer(
     for (const call of calls) {
       const code = codeRepositories && call.name === codeTaskTool.name;
       const inspect = codeRepositories && call.name === inspectTaskTool.name;
+      if (codeRepositories) events.push(toolEvent(call.name, call.arguments));
+      if (code && codeTaskArgs.safeParse(call.arguments).success) await beforeDelegate(events);
       const tool = code
         ? await ctx.ops.chat.delegate({ path, id: request.id, args: call.arguments })
         : inspect
           ? await ctx.ops.chat.inspect({ path, args: call.arguments })
           : await ctx.ops.chat.artifact({ directory, name: call.name, args: call.arguments });
       if (tool.ok && code) return null; // 群聊已经有一条会随任务更新的回复。
+      const resultText = tool.ok ? tool.value.text : tool.reason;
+      if (codeRepositories) events.push({ kind: "tool_result", text: `${call.name}\n${resultText}` });
       if (tool.ok && "path" in tool.value && typeof tool.value.path === "string" && tool.value.path) artifacts.add(tool.value.path);
       messages.push({
         role: "toolResult",
         toolCallId: call.id,
         toolName: call.name,
-        content: [{ type: "text", text: tool.ok ? tool.value.text : tool.reason }],
+        content: [{ type: "text", text: resultText }],
         isError: !tool.ok,
         timestamp: request.at,
       });
