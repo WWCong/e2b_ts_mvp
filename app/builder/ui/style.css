@@ -11,6 +11,7 @@
   color: var(--ink);
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); }
 header { display: flex; align-items: center; gap: 12px; padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .brand { font-weight: 700; }
@@ -57,12 +58,27 @@ main > * { min-height: 0; overflow: auto; }
 .retry:disabled { color: var(--muted); cursor: default; }
 .reply-artifacts { display: flex; flex-wrap: wrap; gap: 4px 12px; list-style: none; margin: 4px 0 0; padding: 0; overflow-wrap: anywhere; }
 .reply-artifacts a { color: var(--accent); }
-.code-trace { margin-top: 6px; font-size: 12px; }
-.code-trace summary { cursor: pointer; color: var(--accent); padding: 3px 0; }
+.task-card { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; color: var(--ink); }
+.task-card:hover { background: var(--accent-soft); }
+.task-card-title { font-weight: 600; overflow-wrap: anywhere; }
+.task-card-status { color: var(--muted); font-size: 12px; }
+.task-detail-link { display: inline-block; margin-top: 5px; color: var(--accent); font-size: 12px; }
+#task-detail { flex: 1; min-height: 0; overflow: auto; background: var(--panel); }
+.task-page { max-width: 1060px; margin: 0 auto; padding: 24px 32px 48px; }
+.task-back { color: var(--accent); }
+.task-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin-top: 20px; }
+.task-heading h1 { margin: 0; font-size: 24px; overflow-wrap: anywhere; }
+.task-state { flex: none; color: var(--muted); }
+.task-room { color: var(--muted); margin: 8px 0 24px; overflow-wrap: anywhere; }
+.task-context, .task-execution { margin-top: 24px; }
+.task-page h2 { margin: 0 0 10px; font-size: 16px; }
+.task-context .text { white-space: pre-wrap; line-height: 1.6; overflow-wrap: anywhere; }
+.task-artifacts { margin-top: 20px; }
 .trace-events { list-style: none; margin: 8px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--line); }
-.trace-events li + li { margin-top: 10px; }
+.trace-events li + li { margin-top: 20px; }
 .trace-meta { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
 .trace-meta > span, .trace-meta time { color: var(--muted); }
+.trace-meta time { font-size: 12px; }
 .trace-events pre { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font: inherit; line-height: 1.5; }
 .trace-empty, .trace-error { margin: 6px 0; color: var(--muted); }
 #say { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
@@ -71,3 +87,8 @@ main > * { min-height: 0; overflow: auto; }
 #say button[type="submit"] { align-self: flex-end; border: none; background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 14px; cursor: pointer; }
 #mention { position: absolute; bottom: calc(100% + 4px); left: 0; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--accent); font: inherit; cursor: pointer; }
 #mention:hover, #mention:focus-visible { background: var(--accent-soft); }
+@media (max-width: 600px) {
+  .task-page { padding: 18px 16px 32px; }
+  .task-heading { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .task-heading h1 { font-size: 20px; }
+}

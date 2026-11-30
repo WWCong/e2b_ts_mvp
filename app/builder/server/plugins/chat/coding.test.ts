@@ -35,23 +35,30 @@ type TraceEvent = {
   kind: string;
   text: string;
 };
+type CodeStatus = "running" | "done" | "needs_input";
+const card = (id: string, codeStatus: CodeStatus) => ({
+  id: `code-${id}`, role: "builder", codeMessage: "card", codeTaskId: id, codeStatus,
+});
+const report = (id: string, codeStatus: Exclude<CodeStatus, "running">) => ({
+  role: "builder", codeMessage: "report", codeTaskId: id, replyTo: id, codeStatus,
+});
 
 async function boot(
   root: string,
   complete: Llm["complete"],
   coding?: CodingExecutor,
-  { beforeWorkspaceWrite, ...config }: {
+  { afterWorkspaceWrite, ...config }: {
     codeRepositories?: string[];
     codeMaxAttempts?: number;
-    beforeWorkspaceWrite?: (...args: Parameters<Volume["write"]>) => Promise<void>;
+    afterWorkspaceWrite?: (...args: Parameters<Volume["write"]>) => Promise<void>;
   } = {},
 ) {
   const workspace = localDir(join(root, "tree"));
-  if (beforeWorkspaceWrite) {
+  if (afterWorkspaceWrite) {
     const write = workspace.write;
     workspace.write = async (...args) => {
-      await beforeWorkspaceWrite(...args);
       await write(...args);
+      await afterWorkspaceWrite(...args);
     };
   }
   const state = localDir(join(root, "state"));
@@ -80,7 +87,10 @@ async function boot(
     async trace(id: string) {
       const result = await kernel.reap(outside.submit("chat_trace", { path, id }, "小周"));
       if (!result.ok) throw new Error(result.reason);
-      return (result.value as { events: TraceEvent[] }).events;
+      return result.value as {
+        events: TraceEvent[];
+        task: { id: string; title: string; status: CodeStatus; artifacts?: string[] };
+      };
     },
     async waitForExit(operation: string, index = 0) {
       const deadline = Date.now() + 1_000;
@@ -95,7 +105,7 @@ async function boot(
   };
 }
 
-test("房间继续聊天和使用 @builder，一个后台任务汇报多个仓库的 diff 和测试", async () => {
+test("后台任务先发卡片，完成后在后续聊天之后另发多仓库结果", async () => {
   const root = await mkdtemp(join(tmpdir(), "builder-code-"));
   const releaseCode = Promise.withResolvers<void>();
   const requests: CodingRequest[] = [];
@@ -128,33 +138,54 @@ test("房间继续聊天和使用 @builder，一个后台任务汇报多个仓�
     expect(await app.waitForExit("chat_answer")).toMatchObject({ result: { ok: true, value: { path } } });
     expect(await app.read()).toMatchObject({
       ok: true,
-      value: expect.arrayContaining([expect.objectContaining({ role: "builder", replyTo: original.id, codeStatus: "running" })]),
+      value: [{ id: original.id }, card(original.id, "running")],
     });
+    expect((await app.trace(original.id)).task).toMatchObject({ id: original.id, title: expect.any(String), status: "running" });
 
-    expect(await app.post("我补一段文案", "小林")).toMatchObject({ text: "我补一段文案" });
+    const ordinary = await app.post("我补一段文案", "小林");
     const followUp = await app.post("@builder 先回答聊天问题", "小林");
     await app.waitForExit("chat_answer", 1);
     expect(await app.read()).toMatchObject({
       ok: true,
-      value: expect.arrayContaining([
-        expect.objectContaining({ role: "builder", replyTo: original.id, codeStatus: "running" }),
-        expect.objectContaining({ role: "builder", replyTo: followUp.id, text: "可以继续讨论。" }),
-      ]),
+      value: [
+        { id: original.id },
+        card(original.id, "running"),
+        { id: ordinary.id, text: "我补一段文案" },
+        { id: followUp.id },
+        { role: "builder", replyTo: followUp.id, text: "可以继续讨论。" },
+      ],
     });
 
+    await Bun.sleep(5);
+    const finishStartedAt = Date.now();
     releaseCode.resolve();
     expect(await app.waitForExit("chat_code")).toMatchObject({ result: { ok: true, value: { path } } });
     const artifacts = finished.repositories.map(({ name }) => `feat_x/code-${original.id}-${name}.diff`);
     const chat = await app.read();
-    const messages = chat.ok ? (chat.value as { replyTo?: string; text: string; artifacts?: string[] }[]) : [];
-    const replies = messages.filter((message) => message.replyTo === original.id);
-    expect(replies).toMatchObject([{ role: "builder", codeStatus: "done" }]);
-    expect([...(replies[0]?.artifacts ?? [])].sort()).toEqual(artifacts.sort());
-    expect(replies[0]?.text).toContain(finished.summary);
+    expect(chat).toMatchObject({
+      ok: true,
+      value: [
+        { id: original.id },
+        card(original.id, "done"),
+        { id: ordinary.id },
+        { id: followUp.id },
+        { replyTo: followUp.id },
+        report(original.id, "done"),
+      ],
+    });
+    const messages = chat.ok ? (chat.value as { id: string; at: number; text: string; artifacts?: string[] }[]) : [];
+    const last = messages.at(-1)!;
+    expect(last.id).not.toBe(`code-${original.id}`);
+    expect(last.at).toBeGreaterThanOrEqual(finishStartedAt);
+    expect(last.text).toContain(finished.summary);
+    expect([...(last.artifacts ?? [])].sort()).toEqual([...artifacts].sort());
+    const trace = await app.trace(original.id);
+    expect(trace.task).toMatchObject({ id: original.id, status: "done" });
+    expect([...(trace.task.artifacts ?? [])].sort()).toEqual([...artifacts].sort());
     expect(requests).toMatchObject([{ id: original.id, task: expect.stringContaining(task) }]);
     for (const repo of finished.repositories) {
-      expect(replies[0]?.text).toContain(repo.name);
-      expect(replies[0]?.text).toContain(repo.tests);
+      expect(last.text).toContain(repo.name);
+      expect(last.text).toContain(repo.tests);
       const saved = await app.workspace.read(`feat_x/code-${original.id}-${repo.name}.diff`);
       expect(new TextDecoder().decode(saved)).toBe(repo.diff);
     }
@@ -220,12 +251,13 @@ test("重启时后台代码任务恢复会话并保留已记录的过程", async
       ok: true,
       value: [
         { id: original.id },
-        { role: "builder", replyTo: original.id, codeStatus: "done", artifacts: [`feat_x/code-${original.id}.diff`] },
+        card(original.id, "done"),
+        { ...report(original.id, "done"), artifacts: [`feat_x/code-${original.id}.diff`] },
       ],
     });
     const saved = await current.workspace.read(`feat_x/code-${original.id}.diff`);
     expect(new TextDecoder().decode(saved)).toBe(frontend.diff);
-    const messages = (await current.trace(original.id)).filter((event) => event.actor === "claude" && event.kind === "message");
+    const messages = (await current.trace(original.id)).events.filter((event) => event.actor === "claude" && event.kind === "message");
     expect(messages.map((event) => event.text)).toEqual(["重启前已读登录模块。", "恢复后继续修改登录按钮。"]);
   } finally {
     await current.close();
@@ -276,7 +308,7 @@ test("子 Agent 的过程边运行边可见，Builder 根据项目测试失败�
     const original = await app.post(`@builder ${task}`);
     await app.waitForExit("chat_answer");
     await running.promise;
-    const live = await app.trace(original.id);
+    const live = (await app.trace(original.id)).events;
     const liveTools = live.filter((event) => event.actor === "claude" && (event.kind === "tool" || event.kind === "tool_result"));
     expect(liveTools.map(({ kind, text }) => ({ kind, text }))).toEqual([
       { kind: "tool", text: observedTool },
@@ -289,7 +321,7 @@ test("子 Agent 的过程边运行边可见，Builder 根据项目测试失败�
       ok: true,
       value: [
         { id: original.id },
-        { role: "builder", replyTo: original.id, codeTaskId: original.id, codeStatus: "running" },
+        card(original.id, "running"),
       ],
     });
 
@@ -313,7 +345,7 @@ test("子 Agent 的过程边运行边可见，Builder 根据项目测试失败�
     expect(recoveryInputs[0]).toContain(observedResult);
     expect(recoveryInputs[0]).toContain(frontend.name);
     expect(recoveryInputs[0]).toContain(failure);
-    const completed = await app.trace(original.id);
+    const completed = (await app.trace(original.id)).events;
     const dispatches = completed.filter((event) => event.actor === "builder" && event.kind === "dispatch");
     expect(dispatches.map((event) => event.text)).toEqual(requests.map((request) => request.task));
     expect(completed.some((event) => event.kind === "error" && event.text.includes(failure))).toBe(true);
@@ -322,9 +354,13 @@ test("子 Agent 的过程边运行边可见，Builder 根据项目测试失败�
     expect(completed.some((event) => event.actor === "builder" && event.kind === "result" && event.text === finished.summary)).toBe(true);
     expect(await app.read()).toMatchObject({
       ok: true,
-      value: expect.arrayContaining([expect.objectContaining({
-        replyTo: original.id, codeTaskId: original.id, codeStatus: "done", artifacts: [`feat_x/code-${original.id}.diff`],
-      })]),
+      value: [
+        { id: original.id },
+        card(original.id, "done"),
+        { id: followUp.id },
+        { replyTo: followUp.id, text: "可以继续讨论。" },
+        { ...report(original.id, "done"), artifacts: [`feat_x/code-${original.id}.diff`] },
+      ],
     });
   } finally {
     allowFailure.resolve();
@@ -362,12 +398,14 @@ test.each([
       ok: true,
       value: [
         { id: original.id },
-        { role: "builder", replyTo: original.id, codeTaskId: original.id, codeStatus: "needs_input", text: expect.stringMatching(problem.reason) },
+        card(original.id, "needs_input"),
+        { ...report(original.id, "needs_input"), text: expect.stringMatching(problem.reason) },
       ],
     });
     const trace = await app.trace(original.id);
-    expect(trace.some((event) => event.kind === "error" && event.text.includes(problem.failure))).toBe(true);
-    expect(trace.filter((event) => event.kind === "dispatch")).toHaveLength(1);
+    expect(trace.task).toMatchObject({ id: original.id, status: "needs_input" });
+    expect(trace.events.some((event) => event.kind === "error" && event.text.includes(problem.failure))).toBe(true);
+    expect(trace.events.filter((event) => event.kind === "dispatch")).toHaveLength(1);
   } finally {
     await app.close();
     await rm(root, { force: true, recursive: true });
@@ -398,11 +436,11 @@ test("发布人工处理结果时重启，复用已保存的决定并保留前�
     },
   }, {
     codeMaxAttempts: 2,
-    async beforeWorkspaceWrite(file, data) {
+    async afterWorkspaceWrite(file, data) {
       if (file !== path || typeof data !== "string" || !data.includes('"codeStatus":"needs_input"')) return;
       publishStarted.resolve();
       await interruptPublish.promise;
-      throw new Error("模拟写入聊天前关停");
+      throw new Error("模拟写入聊天后、后台 Run 结束前关停");
     },
   });
   let current = first;
@@ -412,9 +450,15 @@ test("发布人工处理结果时重启，复用已保存的决定并保留前�
     allowResult.resolve();
     await publishStarted.promise;
     expect(attempts).toBe(2);
-    expect(await first.read()).toMatchObject({
+    const artifact = `feat_x/code-${original.id}.diff`;
+    const published = await first.read();
+    expect(published).toMatchObject({
       ok: true,
-      value: [{ id: original.id }, { replyTo: original.id, codeStatus: "running" }],
+      value: [
+        { id: original.id },
+        card(original.id, "needs_input"),
+        { ...report(original.id, "needs_input"), artifacts: [artifact] },
+      ],
     });
     await first.close();
     interruptPublish.resolve();
@@ -433,21 +477,12 @@ test("发布人工处理结果时重启，复用已保存的决定并保留前�
     await current.waitForExit("chat_code");
     expect(modelCalls).toBe(0);
     expect(executorCalls).toBe(0);
-    const artifact = `feat_x/code-${original.id}.diff`;
-    expect(await current.read()).toMatchObject({
-      ok: true,
-      value: [
-        { id: original.id },
-        {
-          replyTo: original.id, codeStatus: "needs_input", artifacts: [artifact],
-          text: expect.stringContaining(failedTests),
-        },
-      ],
-    });
+    expect(await current.read()).toEqual(published);
     expect(new TextDecoder().decode(await current.workspace.read(artifact))).toBe(frontend.diff);
-    const events = await current.trace(original.id);
+    const { events } = await current.trace(original.id);
     expect(events.filter((event) => event.kind === "error")).toHaveLength(2);
     expect(events.filter((event) => event.kind === "recovery")).toHaveLength(2);
+    expect(events.filter((event) => event.kind === "report")).toMatchObject([{ text: expect.stringContaining(failedTests) }]);
   } finally {
     allowResult.resolve();
     interruptPublish.resolve();
@@ -492,8 +527,8 @@ test("主 Agent 诊断配置错误和无代码改动，再交付实际补丁", a
     expect(contexts[0]).toContain(configurationError);
     expect(contexts[1]).toContain(emptySummary);
     expect(contexts[1]).toContain("no_changes");
-    const trace = await app.trace(original.id);
-    expect(trace.filter((event) => event.kind === "recovery").map((event) => event.text)).toEqual(
+    const { events } = await app.trace(original.id);
+    expect(events.filter((event) => event.kind === "recovery").map((event) => event.text)).toEqual(
       diagnostics.map((diagnostic) => diagnostic.reason),
     );
     const artifact = `feat_x/code-${original.id}.diff`;
@@ -501,7 +536,8 @@ test("主 Agent 诊断配置错误和无代码改动，再交付实际补丁", a
       ok: true,
       value: [
         { id: original.id },
-        { replyTo: original.id, codeStatus: "done", artifacts: [artifact] },
+        card(original.id, "done"),
+        { ...report(original.id, "done"), artifacts: [artifact] },
       ],
     });
     expect(new TextDecoder().decode(await app.workspace.read(artifact))).toBe(frontend.diff);

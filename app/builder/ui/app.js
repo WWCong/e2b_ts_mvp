@@ -16,7 +16,9 @@ const state = {
   /** 路径 → { kind: "structure" | "artifact" | "chat", node } */
   index: new Map(),
   /** 选中的：结构、产物或聊天的路径（根是 ""） */
-  selected: decodeURIComponent(location.hash.slice(1)),
+  selected: "",
+  /** 正在查看的代码任务，含所属聊天，供深链接与事件刷新使用 */
+  task: null,
   /** 右边显示的聊天 */
   chat: null,
   messages: [],
@@ -121,6 +123,9 @@ const parentOf = (path) => path.split("/").slice(0, -1).join("/");
 const mainChatOf = (structure) => (structure ? `${structure}/main.chat` : "main.chat");
 
 function select(path) {
+  state.task = null;
+  $("workspace").hidden = false;
+  $("task-detail").hidden = true;
   state.selected = path;
   history.replaceState(null, "", `#${encodeURIComponent(path)}`);
   const found = state.index.get(path);
@@ -154,13 +159,45 @@ async function renderView(path, kind) {
     : `<div class="doc"><pre>${esc(text)}</pre></div>`;
 }
 
-window.addEventListener("hashchange", async () => {
+function taskHref(path, id) {
+  return `#task?${new URLSearchParams({ chat: path, id })}`;
+}
+
+function readRoute() {
+  if (location.hash.startsWith("#task?")) {
+    const params = new URLSearchParams(location.hash.slice(6));
+    const path = params.get("chat");
+    const id = params.get("id");
+    if (path && /(^|\/)[\p{L}\p{N}_-]+\.chat$/u.test(path) && /^[a-f0-9-]{36}$/i.test(id ?? "") &&
+      path.split("/").every((part) => part && !part.startsWith("."))) return { path, id };
+    return { invalidTask: true };
+  }
+  try {
+    return { selected: decodeURIComponent(location.hash.slice(1)) };
+  } catch {
+    return { selected: "" };
+  }
+}
+
+async function navigate() {
   const hash = location.hash;
-  const path = decodeURIComponent(hash.slice(1));
-  if (path === state.selected) return;
-  if (!state.index.has(path)) await loadTree();
-  if (location.hash === hash) select(path);
-});
+  const route = readRoute();
+  if (route.path) {
+    await openTask(route.path, route.id);
+    return;
+  }
+  if (route.invalidTask) {
+    state.task = null;
+    $("workspace").hidden = true;
+    $("task-detail").hidden = false;
+    $("task-detail").innerHTML = '<div class="task-page"><a href="#">← 返回主聊天</a><p role="alert">任务链接不完整或无效</p></div>';
+    return;
+  }
+  if (!state.index.has(route.selected)) await loadTree();
+  if (location.hash === hash) select(state.index.has(route.selected) ? route.selected : "");
+}
+
+window.addEventListener("hashchange", () => navigate().catch(console.error));
 
 // ---- 聊天 ----
 let chatRequest = 0;
@@ -185,6 +222,7 @@ async function refreshChat(path) {
   const saved = new Set(messages.map((message) => message.id));
   state.messages = [...messages, ...state.messages.filter((message) => !saved.has(message.id))];
   renderMessages();
+  if (state.task) renderTask(traceFor(state.task.path, state.task.id));
 }
 
 function renderMessages() {
@@ -202,40 +240,85 @@ const traces = new Map();
 
 function traceFor(path, id) {
   const key = JSON.stringify([path, id]);
-  if (!traces.has(key)) traces.set(key, { path, id, open: false, events: [], loaded: false, loading: false, dirty: false, error: "" });
+  if (!traces.has(key)) traces.set(key, { path, id, events: [], loaded: false, loading: false, dirty: false, error: "", task: null });
   return traces.get(key);
 }
 
 const actorLabels = { builder: "Builder", claude: "Claude Code", system: "系统" };
 const eventLabels = {
   dispatch: "派单", message: "消息", tool: "工具调用", tool_result: "工具结果",
-  error: "错误", recovery: "恢复处理", status: "状态", result: "结果",
+  error: "错误", recovery: "恢复处理", status: "状态", result: "结果", report: "同步主聊天",
 };
+const taskStatuses = { running: "执行中", done: "已完成", failed: "执行失败", needs_input: "等待确认" };
+const taskIdOf = (message) => message.codeTaskId ?? (message.codeStatus ? message.replyTo : null);
+
+function taskMessages(id) {
+  return state.messages.filter((message) => taskIdOf(message) === id);
+}
+
+function taskTitle(message, quoted) {
+  return message.codeTitle || quoted?.text.replace(/^@builder\s*/i, "") || "代码任务";
+}
+
+function renderTaskLink(message, quoted) {
+  const id = taskIdOf(message);
+  if (!id) return "";
+  const href = taskHref(state.chat, id);
+  if (message.codeMessage !== "card") return `<a class="task-detail-link" href="${esc(href)}">查看任务详情</a>`;
+  const latest = taskMessages(id).findLast((item) => item.codeStatus);
+  const status = taskStatuses[latest?.codeStatus ?? message.codeStatus] || "代码任务";
+  return `<a class="task-card" href="${esc(href)}"><span class="task-card-title">${esc(taskTitle(message, quoted))}</span><span class="task-card-status">${esc(status)}<span aria-hidden="true"> →</span></span></a>`;
+}
 
 function traceContent(trace) {
-  if (trace.error) return `<div class="trace-error" role="alert">${esc(trace.error)} <button class="retry" type="button" data-load-trace="${esc(trace.id)}">重新加载</button></div>`;
+  if (trace.error) return `<div class="trace-error" role="alert">${esc(trace.error)} <button class="retry" type="button" data-load-trace>重新加载</button></div>`;
   if (!trace.loaded) return '<p class="trace-empty" role="status">正在读取执行记录…</p>';
   if (!trace.events.length) return '<p class="trace-empty">还没有执行记录</p>';
   return `<ol class="trace-events" aria-label="代码任务执行时间线">${trace.events.map((event) => {
-    const at = new Date(event.at).toLocaleTimeString("zh-CN", { hour12: false });
+    const at = new Date(event.at).toLocaleString("zh-CN", { hour12: false });
     return `<li><div class="trace-meta"><strong>${esc(actorLabels[event.actor] ?? event.actor)}</strong><span>${esc(eventLabels[event.kind] ?? event.kind)}</span><time>${esc(at)}</time></div><pre>${esc(event.text)}</pre></li>`;
   }).join("")}</ol>`;
 }
 
-function renderTrace(message) {
-  const id = message.codeTaskId ?? (message.codeStatus ? message.replyTo : null);
-  if (!id) return "";
-  const trace = traceFor(state.chat, id);
-  const statuses = { running: "执行中", done: "已完成", failed: "执行失败", needs_input: "等待确认" };
-  const status = statuses[message.codeStatus];
-  return `<details class="code-trace" data-trace="${esc(id)}"${trace.open ? " open" : ""}><summary>执行记录${status ? ` · ${status}` : ""}</summary><div class="trace-body">${traceContent(trace)}</div></details>`;
+function viewingTrace(trace) {
+  return state.task?.path === trace.path && state.task.id === trace.id;
 }
 
-function updateTrace(trace) {
-  if (trace.path !== state.chat) return;
-  for (const details of $("messages").querySelectorAll("[data-trace]")) {
-    if (details.dataset.trace === trace.id) details.querySelector(".trace-body").innerHTML = traceContent(trace);
+function renderTask(trace) {
+  if (!viewingTrace(trace)) return;
+  const page = $("task-detail");
+  const key = JSON.stringify([trace.path, trace.id]);
+  const atBottom = page.dataset.task === key && page.dataset.loaded === "true" &&
+    page.scrollHeight - page.scrollTop - page.clientHeight < 60;
+  const messages = state.chat === trace.path ? taskMessages(trace.id) : [];
+  const original = trace.task?.request ??
+    (state.chat === trace.path ? state.messages.find((message) => message.id === trace.id) : null);
+  const latest = messages.findLast((message) => message.codeStatus);
+  const title = trace.task?.title || messages.find((message) => message.codeTitle)?.codeTitle || taskTitle({}, original);
+  const status = trace.task?.status ?? latest?.codeStatus;
+  const artifacts = trace.task?.artifacts ?? latest?.artifacts ?? [];
+  const links = artifacts.map((path) => `<li><a href="#${encodeURIComponent(path)}">打开 ${esc(path.split("/").at(-1))}</a></li>`).join("");
+  page.innerHTML = `<div class="task-page"><a class="task-back" href="#${encodeURIComponent(trace.path)}">← 返回主聊天</a><div class="task-heading"><h1>${esc(title)}</h1><span class="task-state" role="status">${esc(taskStatuses[status] || "读取中")}</span></div><p class="task-room">${esc(parentOf(trace.path) || "（根）")} / ${esc(trace.path.split("/").at(-1))}</p><section class="task-context"><h2>原始请求</h2>${original?.author ? `<div class="trace-meta"><strong>${esc(original.author)}</strong></div>` : ""}<div class="text">${esc(original?.text || (trace.loaded ? "此聊天中未找到原始请求" : "正在读取原始请求…"))}</div></section>${links ? `<ul class="reply-artifacts task-artifacts">${links}</ul>` : ""}<section class="task-execution"><h2>执行记录</h2>${traceContent(trace)}</section></div>`;
+  page.dataset.task = key;
+  page.dataset.loaded = String(trace.loaded);
+  if (atBottom) page.scrollTop = page.scrollHeight;
+}
+
+async function openTask(path, id) {
+  const changed = state.task?.path !== path || state.task.id !== id;
+  state.task = { path, id };
+  ++viewRequest;
+  $("workspace").hidden = true;
+  $("task-detail").hidden = false;
+  if (changed) {
+    $("task-detail").dataset.task = "";
+    $("task-detail").scrollTop = 0;
   }
+  $("where").textContent = `${parentOf(path) || "（根）"} / 代码任务`;
+  const trace = traceFor(path, id);
+  renderTask(trace);
+  const chat = openChat(path).then(() => renderTask(trace));
+  await Promise.all([chat, refreshTrace(trace)]);
 }
 
 async function refreshTrace(trace) {
@@ -249,25 +332,30 @@ async function refreshTrace(trace) {
     try {
       const result = await call("chat_trace", { path: trace.path, id: trace.id });
       trace.events = result.events;
+      trace.task = result.task ?? null;
       trace.loaded = true;
       trace.error = "";
     } catch (err) {
       trace.error = err.message || "执行记录加载失败";
     }
-    updateTrace(trace);
-  } while (trace.dirty && trace.open);
+    renderTask(trace);
+  } while (trace.dirty && viewingTrace(trace));
   trace.loading = false;
 }
 
-async function refreshOpenTraces() {
-  await Promise.all([...traces.values()].filter((trace) => trace.path === state.chat && trace.open).map(refreshTrace));
+async function refreshActiveTask() {
+  if (state.task) await refreshTrace(traceFor(state.task.path, state.task.id));
 }
+
+$("task-detail").addEventListener("click", (ev) => {
+  if (ev.target.closest("[data-load-trace]")) refreshActiveTask();
+});
 
 function renderMessage(message, quoted) {
   const at = new Date(message.at).toLocaleString("zh-CN", { hour12: false });
   const mine = state.name && message.author === state.name;
   const kind = message.role === "builder" ? " builder" : mine ? " mine" : "";
-  const quote = quoted
+  const quote = quoted && message.codeMessage !== "card"
     ? `<blockquote class="reply-quote"><strong>${esc(quoted.author)}</strong><div class="text">${esc(quoted.text)}</div></blockquote>`
     : "";
   const artifacts = message.artifacts?.map((path) =>
@@ -281,17 +369,8 @@ function renderMessage(message, quoted) {
       : "";
     status = `<div class="reply-status">builder 回复失败${retry}</div>`;
   }
-  return `<li class="message${kind}"><span class="who">${esc(message.author)}</span><time>${esc(at)}</time>${quote}<div class="text">${esc(message.text)}</div>${links}${status}${renderTrace(message)}</li>`;
+  return `<li class="message${kind}"><span class="who">${esc(message.author)}</span><time>${esc(at)}</time>${quote}<div class="text">${esc(message.text)}</div>${links}${status}${renderTaskLink(message, quoted)}</li>`;
 }
-
-$("messages").addEventListener("toggle", (ev) => {
-  const details = ev.target;
-  if (!details.matches("[data-trace]") || !details.isConnected) return;
-  const trace = traceFor(state.chat, details.dataset.trace);
-  if (trace.open === details.open) return;
-  trace.open = details.open;
-  if (trace.open) refreshTrace(trace);
-}, true);
 
 $("say").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -315,11 +394,6 @@ $("say").addEventListener("submit", async (ev) => {
 });
 
 $("messages").addEventListener("click", async (ev) => {
-  const loadTrace = ev.target.closest("[data-load-trace]");
-  if (loadTrace) {
-    await refreshTrace(traceFor(state.chat, loadTrace.dataset.loadTrace));
-    return;
-  }
   const artifact = ev.target.closest("[data-artifact]");
   if (artifact?.dataset.artifact === state.selected && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
     ev.preventDefault();
@@ -423,7 +497,7 @@ function queueProgress(progress) {
     if (!ids.length) return;
     try {
       await refreshChat(path);
-      await Promise.all(ids.map((id) => traceFor(path, id)).filter((trace) => trace.open).map(refreshTrace));
+      if (state.task?.path === path && ids.includes(state.task.id)) await refreshActiveTask();
     } catch (err) {
       console.error(err);
     }
@@ -433,7 +507,7 @@ function queueProgress(progress) {
 function listen() {
   const events = new EventSource("/events");
   events.onopen = () => {
-    Promise.all([loadTree(), refreshChat(state.chat)]).then(refreshOpenTraces).catch(console.error);
+    Promise.all([loadTree(), refreshChat(state.chat)]).then(refreshActiveTask).catch(console.error);
   };
   events.onmessage = async (ev) => {
     try {
@@ -453,7 +527,7 @@ function listen() {
         await refreshChat(value.path);
       } else if (event.operation === "chat_answer" || event.operation === "chat_code") {
         await Promise.all([loadTree(), refreshChat(value.path)]);
-        await refreshOpenTraces();
+        await refreshActiveTask();
       } else if (event.operation === "tree_create") {
         await loadTree();
       }
@@ -469,5 +543,5 @@ $("me").addEventListener("click", () => {
 });
 $("me").textContent = state.name || "填名字";
 await loadTree();
-select(state.index.has(state.selected) ? state.selected : "");
+await navigate();
 listen();

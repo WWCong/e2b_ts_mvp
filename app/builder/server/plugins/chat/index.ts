@@ -15,6 +15,8 @@ export type Message = {
   builderStatus?: "pending" | "failed" | "done";
   codeStatus?: CodeTask["status"];
   codeTaskId?: string;
+  codeMessage?: "card" | "report";
+  codeTitle?: string;
   role?: "builder";
   replyTo?: string;
   artifacts?: string[];
@@ -35,6 +37,7 @@ type CodeTask = {
   path: string;
   dispatchId: string;
   task: string;
+  title?: string;
   sessionId?: string;
   runs?: CodeRun[];
   startedAt?: number;
@@ -55,6 +58,11 @@ type CodeTask = {
 const chatPath = treePath.refine((p) => /(^|\/)[\p{L}\p{N}_-]+\.chat$/u.test(p), "path: <structure>/<name>.chat");
 const requestInput = z.object({ path: chatPath, id: z.string().min(1) });
 const mentioned = /(?:^|[^\w@])@builder(?![\w-])/i;
+
+function codeTitle(text: string) {
+  const heading = text.replace(/@builder\b/ig, "").trim().split(/\r?\n/, 1)[0] ?? "";
+  return heading.length > 100 ? heading.slice(0, 100) + "…" : heading || "代码任务";
+}
 
 function serialByPath() {
   const queues = new Map<string, Promise<unknown>>();
@@ -119,12 +127,11 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
     ctx.log("info", JSON.stringify({ type: "code.progress", path: job.path, id: job.id }));
   }
 
-  async function publishCode(job: CodeTask) {
+  async function publishCode(ctx: Ctx, job: CodeTask) {
     const artifacts: string[] = [];
-    let text = "Claude Code 正在处理代码任务。";
-    if (job.runs && job.runs.length > 1) text = `Claude Code 正在继续处理代码任务（第 ${job.runs.length} 次执行）。`;
-    if (job.status === "failed") text = "Claude Code 没能完成这次代码任务。检查编码服务配置后，可以重新发送请求。";
-    if (job.status === "needs_input") text = `需要你处理\n${job.humanReason || "任务遇到需要人工处理的问题。"}`;
+    let text = "这项任务处理完了。";
+    if (job.status === "failed") text = "我没能完成这项任务，具体错误已记在任务详情里。";
+    if (job.status === "needs_input") text = `这项任务需要你处理。\n${job.humanReason || "任务遇到需要人工处理的问题。"}`;
     if ((job.status === "done" || job.status === "needs_input") && job.result) {
       const result = job.result;
       const repositories = "repositories" in result ? result.repositories : [{ name: "repo", diff: result.diff, tests: result.tests }];
@@ -147,19 +154,44 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
         artifacts.push(path);
       }
     }
-    await writeChat(job.path, async () => {
+    const report = await writeChat(job.path, async () => {
       const messages = await load(job.path);
       const id = `code-${job.id}`;
-      const previous = messages.find((message) => message.id === id);
+      const cardIndex = messages.findIndex((message) => message.id === id);
+      const previous = messages[cardIndex];
+      // 旧格式的终态消息已经同步到主聊天，原样保留。进行中的旧任务会在下一次更新切换为卡片。
+      if (previous?.codeStatus && previous.codeStatus !== "running" && !previous.codeMessage) return;
       if (job.status === "running" && previous?.codeStatus && previous.codeStatus !== "running") return;
-      const reply: Message = {
-        id, author: "Builder", role: "builder", replyTo: job.id, codeStatus: job.status, codeTaskId: job.id, text: clean(text), at: previous?.at ?? Date.now(),
-        ...(artifacts.length ? { artifacts } : {}),
+      const title = job.title ?? codeTitle(clean(messages.find((message) => message.id === job.id)?.text ?? ""));
+      const reference = {
+        author: "Builder", role: "builder" as const, replyTo: job.id,
+        codeStatus: job.status, codeTaskId: job.id, codeTitle: title,
       };
-      if (previous) messages[messages.indexOf(previous)] = reply;
-      else messages.push(reply);
+      if (previous?.codeMessage === "card" && previous.codeStatus === job.status && job.status === "running") return;
+      const card: Message = {
+        ...reference, id, codeMessage: "card",
+        text: "我先在后台处理，完成后在这里同步。",
+        at: previous?.at ?? Date.now(),
+      };
+      if (previous) messages[cardIndex] = card;
+      else messages.push(card);
+
+      let report: Message | undefined;
+      if (job.status !== "running") {
+        const reportId = `code-${job.id}-report`;
+        report = messages.find((message) => message.id === reportId);
+        if (!report) {
+          report = {
+            ...reference, id: reportId, codeMessage: "report", text: clean(text), at: Date.now(),
+            ...(artifacts.length ? { artifacts } : {}),
+          };
+          messages.push(report);
+        }
+      }
       await save(job.path, messages);
+      return report;
     });
+    if (report) await record(ctx, job, "builder", "report", report.text, report.id);
   }
 
   async function start(ctx: Ctx, path: string, request: StoredMessage) {
@@ -192,11 +224,26 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
         api: true,
         usage: "查看当前聊天中一个代码任务的派单、执行、报错和恢复记录",
         input: z.object({ path: chatPath, id: z.uuid() }),
-        output: opaque<{ events: TraceEvent[] }>(),
+        output: opaque<{
+          events: TraceEvent[];
+          task: {
+            id: string; title: string; status: CodeTask["status"]; artifacts?: string[];
+            request?: Pick<Message, "author" | "text" | "at">;
+          };
+        }>(),
         impl: async (_ctx, { path, id }) => {
           const job = await loadCode(id);
           if (!job || job.path !== path) throw new Error("当前聊天里找不到这个代码任务");
-          return { events: await readTrace(id) };
+          const messages = await load(path);
+          const request = messages.find((message) => message.id === id);
+          const report = messages.find((message) => message.id === `code-${id}-report`) ??
+            messages.find((message) => message.id === `code-${id}`);
+          const task = {
+            id, title: job.title ?? codeTitle(clean(request?.text ?? "")), status: job.status,
+            artifacts: report?.artifacts,
+            request: request && { author: request.author, text: clean(request.text), at: request.at },
+          };
+          return { task, events: await readTrace(id) };
         },
       }),
 
@@ -314,6 +361,7 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
             if (request?.builderStatus !== "pending") throw new Error("找不到仍在处理的原始请求");
             job = {
               id, path, dispatchId: ctx.runId, task: `用户请求：${request.text}\n\n任务说明：${task}`, status: "running",
+              title: codeTitle(clean(request.text)),
               startedAt: Date.now(), maxAttempts: codeMaxAttempts, timeoutMinutes: codeTimeoutMinutes, budgetUsd: codeBudgetUsd,
             };
             await saveCode(job);
@@ -321,14 +369,15 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
           if (job.dispatchId !== ctx.runId) return { path, text: "该请求已经有一个代码任务" };
           if (job.status === "running") {
             await record(ctx, job, "builder", "dispatch", job.task, `${id}-dispatch-0`);
-            await publishCode(job);
+            await publishCode(ctx, job);
           }
           const spawned = await ctx.spawn("chat_code", { id });
           if (!spawned.ok) {
             ctx.signal.throwIfAborted();
             job = { ...job, status: "failed" };
             await saveCode(job);
-            await publishCode(job);
+            await record(ctx, job, "system", "error", spawned.reason, `${id}-dispatch-error`);
+            await publishCode(ctx, job);
           }
           return { path, text: spawned.ok ? "代码任务已开始" : "代码任务启动失败" };
         },
@@ -342,7 +391,7 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
           if (!coding || !job) throw new Error("找不到代码执行器或任务");
           // 重放时按原顺序走完已记录的恢复调用，让内核回送相同的主 Agent 决策。
           if (job.status !== "running" && !job.runs?.length) {
-            await publishCode(job);
+            await publishCode(ctx, job);
             return { path: job.path };
           }
           job.startedAt ??= Date.now();
@@ -359,7 +408,7 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
               job.status = "running";
               await saveCode(job);
               await record(ctx, job, "builder", "dispatch", run.task, `${id}-dispatch-${index}`);
-              await publishCode(job);
+              await publishCode(ctx, job);
               const timeout = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
               const signal = AbortSignal.any([ctx.signal, timeout]);
               try {
@@ -458,7 +507,7 @@ export default plugin({ needs: ["workspace"], wants: ["store"] }, ({
               break;
             }
           }
-          await publishCode(job);
+          await publishCode(ctx, job);
           return { path: job.path };
         },
       }),
