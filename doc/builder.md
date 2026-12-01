@@ -66,11 +66,11 @@ ANTHROPIC_API_KEY=your-key
 BUILDER_CODE_REPOS='{"frontend":"/path/to/frontend","backend":{"path":"/path/to/backend","test":"node --test"}}'
 ```
 
-重启 Builder 后，在主聊天发「`@builder 在 backend 实现用户状态接口，并在 frontend 加上状态展示`」。接单后，Builder 会在原聊天发一张任务卡片。任务在后台运行，同一个 Claude Code 会话可以跨仓库修改，每个仓库从自己的已提交 HEAD 独立检出。
+重启 Builder 后，在主聊天发「`@builder 在 backend 实现用户状态接口，并在 frontend 加上状态展示`」。主 Agent 派单后，原群聊会出现任务卡片，左侧树也会在这个群聊下面列出「后台任务」。每项显示任务标题和当前状态，最近创建的任务排在最前面。同一个 Claude Code 会话可以跨仓库修改，每个仓库从自己的已提交 HEAD 独立检出。
 
 单仓库仍可用 `BUILDER_CODE_REPO` 和 `BUILDER_CODE_TEST` 配置。项目测试通过 Linux 的 Bubblewrap 运行，需要主机支持用户命名空间。测试命令未配置或隔离环境不可用时，回复会显示测试跳过。任务状态和检出保存在 `BUILDER_HOME/state/`。
 
-点击卡片进入任务详情，可以看到原始请求，以及主 Agent 派单前的检查、派单指令和后续诊断，子 Agent 的回复、工具入参、工具结果和错误。两个 Agent 的模型 API 返回可读思考文本时，时间线会按接收顺序显示。详情在任务运行时实时更新，刷新页面和服务重启后仍能查看。认证信息会在写入记录前脱敏，超长输出会标明截断。
+点击树里的任务或群聊卡片，都能打开同一个任务会话。原始请求在最前面，接下来可以按顺序阅读主 Agent 给 Worker 的指令、Worker 的回复，以及两个 Agent 各自的工具调用、入参和结果。模型 API 返回可读思考时也会显示在对应 Agent 名下。会话随执行实时更新。可以用左侧树切回群聊、在多个任务之间切换，或复制当前地址直接打开这段会话。刷新页面和服务重启后仍能查看已保存的记录。认证信息会在写入记录前脱敏，超长输出会标明截断。
 
 可在 `.env` 设置 `BUILDER_REASONING=low`，为支持的主 Agent 模型开启思考模式。子 Agent 的思考文本由 Claude 模型和网关返回。
 

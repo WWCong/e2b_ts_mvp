@@ -81,6 +81,7 @@ async function boot(
     if (event.type === "run.exited") exits.push(event);
   });
   await loadPlugin(kernel, modelPlugin, {}, { llm: { name: "test", complete } });
+  await loadPlugin(kernel, join(import.meta.dir, "../tree"), {}, { workspace });
   await loadPlugin(kernel, import.meta.dir, { coding, ...config }, { workspace, state });
   await kernel.boot();
 
@@ -94,6 +95,7 @@ async function boot(
     workspace,
     post,
     read: () => kernel.reap(outside.submit("chat_read", { path })),
+    listTree: () => kernel.reap(outside.submit("tree_list", {})),
     async trace(id: string) {
       const result = await kernel.reap(outside.submit("chat_trace", { path, id }, "小周"));
       if (!result.ok) throw new Error(result.reason);
@@ -160,6 +162,10 @@ test("后台任务先发卡片，完成后在后续聊天之后另发多仓库�
       ok: true,
       value: [{ id: original.id }, card(original.id, "running")],
     });
+    expect(await app.listTree()).toMatchObject({
+      ok: true,
+      value: { structures: [{ path: "feat_x", chats: [{ path, tasks: [{ id: original.id, title: task, status: "running" }] }] }] },
+    });
     const runningTrace = await app.trace(original.id);
     expect(runningTrace.task).toMatchObject({ id: original.id, title: expect.any(String), status: "running" });
     expectTraceSequence(runningTrace.events, [
@@ -214,6 +220,10 @@ test("后台任务先发卡片，完成后在后续聊天之后另发多仓库�
     expect(trace.task).toMatchObject({ id: original.id, status: "done" });
     expect([...(trace.task.artifacts ?? [])].sort()).toEqual([...artifacts].sort());
     expect(requests).toMatchObject([{ id: original.id, task: expect.stringContaining(task) }]);
+    expect(await app.listTree()).toMatchObject({
+      ok: true,
+      value: { structures: [{ path: "feat_x", chats: [{ path, tasks: [{ id: original.id, title: task, status: "done" }] }] }] },
+    });
     for (const repo of finished.repositories) {
       expect(last.text).toContain(repo.name);
       expect(last.text).toContain(repo.tests);

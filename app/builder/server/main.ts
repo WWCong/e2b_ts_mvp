@@ -31,7 +31,11 @@ await host({
     workspace: localDir(tree),
     state: localDir(state),
   },
-  plugins: [join(import.meta.dir, "../../mvp/server/plugins/model"), plugin("tree"), [plugin("chat"), { coding, codeRepositories, ...codePolicy }]],
+  plugins: [
+    join(import.meta.dir, "../../mvp/server/plugins/model"),
+    [plugin("tree"), { sanitizeTaskTitle: coding?.sanitize }],
+    [plugin("chat"), { coding, codeRepositories, ...codePolicy }],
+  ],
   serve: {
     http: {
       port,

@@ -6,6 +6,7 @@ import { sanitizeCodingText, type CodingExecutor, type CodingResult } from "../.
 import { treePath } from "../tree";
 import { answer, artifact, codeTaskArgs } from "./assistant";
 import { recoverCode, type RecoveryDecision } from "./supervision";
+import { codeTitle, type TaskStatus } from "./task-index";
 
 export type Message = {
   id: string;
@@ -13,7 +14,7 @@ export type Message = {
   text: string;
   at: number;
   builderStatus?: "pending" | "failed" | "done";
-  codeStatus?: CodeTask["status"];
+  codeStatus?: TaskStatus;
   codeTaskId?: string;
   codeMessage?: "card" | "report";
   codeTitle?: string;
@@ -58,11 +59,6 @@ type CodeTask = {
 const chatPath = treePath.refine((p) => /(^|\/)[\p{L}\p{N}_-]+\.chat$/u.test(p), "path: <structure>/<name>.chat");
 const requestInput = z.object({ path: chatPath, id: z.string().min(1) });
 const mentioned = /(?:^|[^\w@])@builder(?![\w-])/i;
-
-function codeTitle(text: string) {
-  const heading = text.replace(/@builder\b/ig, "").trim().split(/\r?\n/, 1)[0] ?? "";
-  return heading.length > 100 ? heading.slice(0, 100) + "…" : heading || "代码任务";
-}
 
 function serialByPath() {
   const queues = new Map<string, Promise<unknown>>();

@@ -5,6 +5,8 @@
 
 import { z } from "zod";
 import { op, opaque, plugin, type Volume } from "stdlib";
+import { sanitizeCodingText } from "../../coding";
+import { tasksInChat, type TaskSummary } from "../chat/task-index";
 
 /** 树里的路径：用 / 分开的几段，每段不以点开头（相对根；根是 ""） */
 export const treePath = z.string().refine((p) => p === "" || p.split("/").every((seg) => seg !== "" && !seg.startsWith(".")), "path: segments joined by /, none empty or starting with .");
@@ -17,33 +19,42 @@ export type Structure = {
   /** 相对树根的路径，根是 "" */
   path: string;
   artifacts: { name: string; path: string }[];
-  chats: { name: string; path: string }[];
+  chats: { name: string; path: string; tasks?: TaskSummary[] }[];
   structures: Structure[];
 };
 
 const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
 
 /** 读出 dir 这个结构：产物、聊天（main 在前）、子结构，各按名字排 */
-async function read(tree: Volume, dir: string): Promise<Structure> {
+async function read(tree: Volume, dir: string, clean: (text: string) => string): Promise<Structure> {
   const node: Structure = { name: dir.split("/").at(-1) ?? "", path: dir, artifacts: [], chats: [], structures: [] };
   for (const name of (await tree.list(dir || ".")).filter((n) => !n.startsWith(".")).sort()) {
     const path = join(dir, name);
-    if ((await tree.stat(path))?.kind === "dir") node.structures.push(await read(tree, path));
-    else if (name.endsWith(".chat")) node.chats.push({ name: name.slice(0, -".chat".length), path });
-    else node.artifacts.push({ name, path });
+    const chat = name.endsWith(".chat");
+    const entry = await tree.stat(path).catch((error) => {
+      if (!chat) throw error;
+      return undefined;
+    });
+    if (entry?.kind === "dir") node.structures.push(await read(tree, path, clean));
+    else if (chat) {
+      const tasks = await tree.read(path).then((data) => tasksInChat(new TextDecoder().decode(data), clean), () => []);
+      node.chats.push({ name: name.slice(0, -".chat".length), path, ...(tasks.length ? { tasks } : {}) });
+    } else node.artifacts.push({ name, path });
   }
   node.chats.sort((a, b) => (a.name === "main" ? -1 : b.name === "main" ? 1 : a.name < b.name ? -1 : 1));
   return node;
 }
 
-export default plugin({ needs: ["workspace"] }, (_config, { workspace: tree }) => ({
+export default plugin({ needs: ["workspace"] }, (
+  { sanitizeTaskTitle = sanitizeCodingText }: { sanitizeTaskTitle?: (text: string) => string } = {}, { workspace: tree },
+) => ({
   operations: {
     list: op({
       api: true,
-      usage: "整棵树：从根开始，每个结构的产物、聊天与子结构",
+      usage: "整棵树：从根开始，每个结构的产物、聊天及其任务、子结构",
       input: z.object({}),
       output: opaque<Structure>(),
-      impl: () => read(tree, ""),
+      impl: () => read(tree, "", sanitizeTaskTitle),
     }),
 
     create: op({
